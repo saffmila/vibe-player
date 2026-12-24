@@ -6,7 +6,6 @@ Hosts tabbed metadata, optional embedded preview player, and multi-timeline cont
 
 import customtkinter as ctk
 import tkinter as tk
-from database import Database
 from video_operations import VideoPlayer, embed_vlc_window
 from PIL import Image, ImageTk
 from image_loader import load_pil_frames
@@ -15,7 +14,6 @@ import queue
 import threading
 import time
 
-db = Database()
 import logging
 
 

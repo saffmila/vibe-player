@@ -3015,6 +3015,10 @@ class TimelineBarWidget(ctk.CTkFrame):
 
     # --- NEW THREAD-SAFE THUMBNAIL LOADING ---
     def load_thumbnails(self, video_path=None, num_thumbs=None):
+        # No video at all: skip spawning a WorkerThread that would have nothing to decode.
+        # Argument-less reloads (zoom change, L3013) still work off self.video_path.
+        if not video_path and not getattr(self, "video_path", None):
+            return
         video_changed = False
         if video_path is not None and video_path != self.video_path:
             self.save_segments_for_path(self.video_path)

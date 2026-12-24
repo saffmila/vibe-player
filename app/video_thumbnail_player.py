@@ -192,10 +192,16 @@ def _apply_windows_immersive_dark_titlebar(widget):
     if sys.platform != "win32":
         return
     try:
-        widget.update_idletasks()
+        # update_idletasks() is only needed to force HWND creation; running it
+        # unconditionally flushes the whole idle queue on every call.
+        if int(widget.winfo_id() or 0) == 0:
+            widget.update_idletasks()
         wid = int(widget.winfo_id())
         GA_ROOT = 2
         hwnd = ctypes.windll.user32.GetAncestor(wid, GA_ROOT) or wid
+        # DWM attribute is per-HWND and sticky; skip repeat calls for the same root.
+        if getattr(widget, "_dark_titlebar_hwnd", None) == hwnd:
+            return
         DWMWA_USE_IMMERSIVE_DARK_MODE = 20
         use_dark = ctypes.c_int(1)
         ctypes.windll.dwmapi.DwmSetWindowAttribute(
@@ -204,6 +210,7 @@ def _apply_windows_immersive_dark_titlebar(widget):
             ctypes.byref(use_dark),
             ctypes.sizeof(use_dark),
         )
+        widget._dark_titlebar_hwnd = hwnd
     except Exception:
         logging.debug("Immersive dark title bar could not be applied.", exc_info=True)
 
@@ -1086,7 +1093,9 @@ class VideoThumbnailPlayer(
         if sys.platform != "win32":
             return
         try:
-            self.update_idletasks()
+            # Only force HWND creation when it does not exist yet (retry loop below).
+            if int(self.winfo_id() or 0) == 0:
+                self.update_idletasks()
             wid = int(self.winfo_id())
             if wid == 0:
                 if _attempt < 10:
