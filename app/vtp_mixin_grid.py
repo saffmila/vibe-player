@@ -5890,6 +5890,7 @@ class VtpGridMixin:
         # close the keyword removal window
         self._close_remove_keyword_window()
 
+    @staticmethod
     def _format_thumb_duration(seconds) -> str:
         """Compact player-style duration for thumbnail labels (``0:37`` / ``1:02:03``)."""
         try:

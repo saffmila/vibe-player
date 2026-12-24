@@ -41,23 +41,40 @@ class Database:
             # Capped at _ENTRY_CACHE_MAXSIZE to prevent unbounded memory growth.
             self._entry_cache: dict[str, dict | None] = {}
 
-            # 1. Unified on 'file_path' (fixed from 'path')
-            if 'file_path' not in self.table.columns:
-                self.table.create_column('file_path', dataset.types.String)
-            if 'is_cached' not in self.table.columns:
-                self.table.create_column('is_cached', dataset.types.Boolean)
-                
-                # Ensure the duration column exists in the files table
-            if 'duration' not in self.table.columns:
-                self.table.create_column('duration', dataset.types.Float)
-                
-            # 2. Index on correct column
-            self.db.query("CREATE INDEX IF NOT EXISTS idx_file_path ON files (file_path)")
+            # 1. Create every column up front. Relying on dataset's lazy auto-sync means a
+            # brand-new DB has no 'id'-bearing rows/columns until the first insert, and
+            # index creation / is_cached queries below would hit a missing column.
+            for col_name, col_type in (
+                ('file_path', dataset.types.String),
+                ('is_cached', dataset.types.Boolean),
+                ('duration', dataset.types.Float),
+                ('filename', self.db.types.text),
+                ('width', dataset.types.Integer),
+                ('height', dataset.types.Integer),
+                ('keywords', self.db.types.text),
+                ('rating', dataset.types.Integer),
+                ('thumbnail_timestamp', dataset.types.Float),
+            ):
+                if col_name not in self.table.columns:
+                    self.table.create_column(col_name, col_type)
 
-            # 3. Loading from correct column 'file_path'
+            # 2. Indexes: exact/range lookups on file_path, plus a partial index so the
+            # startup 'is_cached = 1' scan reads only cached rows instead of the full table.
+            self.db.query("CREATE INDEX IF NOT EXISTS idx_file_path ON files (file_path)")
+            self.db.query(
+                "CREATE INDEX IF NOT EXISTS idx_files_is_cached_true "
+                "ON files (file_path) WHERE is_cached = 1"
+            )
+
+            # 3. Load the fast folder-cached set from the partial index.
             try:
-                # Here was the error - row['path'] vs row['file_path']
-                self._cached_paths_set = {row['file_path'] for row in self.table.find(is_cached=True) if row['file_path']}
+                self._cached_paths_set = {
+                    row['file_path']
+                    for row in self.db.query(
+                        "SELECT file_path FROM files WHERE is_cached = 1 AND file_path IS NOT NULL"
+                    )
+                    if row['file_path']
+                }
                 logging.info(f"State cache loaded: {len(self._cached_paths_set)} items.")
             except Exception as e:
                 logging.error(f"Error filling cache: {e}")
@@ -174,7 +191,10 @@ class Database:
                 is_cached=is_cached,
                 thumbnail_timestamp=thumbnail_time,
             )
-            self.table.insert(new_row)
+            row_id = self.table.insert(new_row)
+            # The cached dict is later passed to table.update(record, ["id"]); without the
+            # primary key that update matches nothing and keywords are silently lost.
+            new_row["id"] = row_id
             # Warm the cache with the newly inserted row
             self._entry_cache[file_path_normalized] = new_row
 
@@ -279,6 +299,19 @@ class Database:
                 return 0, 0
         return 0, 0
 
+    def _folder_prefix_bounds(self, folder_path: str) -> tuple[str, str]:
+        """Return ``(p_lo, p_hi)`` so ``p_lo <= file_path < p_hi`` matches every path under the folder.
+
+        A half-open string range uses the ``file_path`` B-tree index, which a
+        ``LIKE`` with a bound parameter cannot (SQLite's LIKE optimization needs a literal
+        pattern and matching collation). ``p_hi`` bumps the trailing separator by one code point.
+        """
+        p_lo = self.normalize_path(folder_path)
+        if not p_lo.endswith(os.sep):
+            p_lo += os.sep
+        p_hi = p_lo[:-1] + chr(ord(p_lo[-1]) + 1)
+        return p_lo, p_hi
+
     def update_folder_path(self, old_path, new_path):
         try:
             # Normalize both paths
@@ -290,16 +323,31 @@ class Database:
             self.db.query(query_exact, new_path=new_path_normalized, old_path=old_path_normalized)
 
             # 2. Update all children (if old_path was a folder) using string replacement
-            old_prefix = old_path_normalized + os.sep
+            old_prefix, p_hi = self._folder_prefix_bounds(old_path)
             new_prefix = new_path_normalized + os.sep
-            
-            # Prevent database desync and UI starvation by keeping children paths updated
+
+            # Prevent database desync and UI starvation by keeping children paths updated.
+            # Range predicate (not LIKE) so the file_path index is used and '%'/'_' in
+            # folder names are not treated as wildcards.
             query_children = """
                 UPDATE files 
                 SET file_path = :new_prefix || SUBSTR(file_path, LENGTH(:old_prefix) + 1)
-                WHERE file_path LIKE :old_prefix_wildcard
+                WHERE file_path >= :p_lo AND file_path < :p_hi
             """
-            self.db.query(query_children, new_prefix=new_prefix, old_prefix=old_prefix, old_prefix_wildcard=old_prefix + '%')
+            self.db.query(query_children, new_prefix=new_prefix, old_prefix=old_prefix, p_lo=old_prefix, p_hi=p_hi)
+
+            # Keep the fast folder-cached set in sync with the renamed rows.
+            moved = {
+                p for p in self._cached_paths_set
+                if p == old_path_normalized or p.startswith(old_prefix)
+            }
+            if moved:
+                self._cached_paths_set.difference_update(moved)
+                for p in moved:
+                    if p == old_path_normalized:
+                        self._cached_paths_set.add(new_path_normalized)
+                    else:
+                        self._cached_paths_set.add(new_prefix + p[len(old_prefix):])
 
             # 3. Clear memory cache to prevent serving stale/None data to the UI
             self.clear_entry_cache()
@@ -320,42 +368,74 @@ class Database:
             keyword_list = [kw.strip() for kw in keywords.split(",") if kw.strip()]
 
             if not keyword_list and keywords.strip() == "":
-                record = self._get_cached_entry(normalized_path)
+                record = self._get_live_record(normalized_path)
                 if record:
-                    record["keywords"] = ""
-                    self.table.update(record, ["id"])
-                    # cache already holds the same dict reference, so it's updated
+                    # Write first, then touch the shared cached dict, so memory never
+                    # claims a state the DB did not accept.
+                    if self._update_record({**record, "keywords": ""}):
+                        record["keywords"] = ""
+                    else:
+                        self._entry_cache.pop(normalized_path, None)
                 return
 
-            record = self._get_cached_entry(normalized_path)
+            record = self._get_live_record(normalized_path)
             if record:
-                existing_raw = record.get("keywords", "")
+                existing_raw = record.get("keywords") or ""
                 existing_keywords = [kw.strip() for kw in existing_raw.split(",")] if existing_raw else []
-                updated_keywords = sorted(set(existing_keywords + keyword_list))
-                record["keywords"] = ", ".join(updated_keywords)
-                self.table.update(record, ["id"])
-                logging.info(f"Updated keywords for {file_path}: {record['keywords']}")
-            else:
-                # Autotag can run before the thumbnail pipeline inserted a row.
-                # Upsert a minimal record so keywords persist and UI can refresh.
-                width, height = self._guess_media_dimensions(file_path)
-                filename_normalized = os.path.basename(file_path).strip().lower()
-                merged = ", ".join(sorted(set(keyword_list)))
-                new_row = dict(
-                    filename=filename_normalized,
-                    file_path=normalized_path,
-                    width=width,
-                    height=height,
-                    keywords=merged,
-                    rating=0,
-                    is_cached=False,
-                )
-                self.table.upsert(new_row, keys=["file_path"])
-                self._entry_cache[normalized_path] = self.table.find_one(file_path=normalized_path)
-                logging.info(f"Inserted keywords for new DB entry {file_path}: {merged}")
+                updated_keywords = ", ".join(sorted(set(existing_keywords + keyword_list)))
+                if self._update_record({**record, "keywords": updated_keywords}):
+                    record["keywords"] = updated_keywords
+                    logging.info(f"Updated keywords for {file_path}: {updated_keywords}")
+                    return
+                # UPDATE matched 0 rows: the cached dict outlived its DB row. Drop it and
+                # fall through to the insert path instead of reporting a phantom success.
+                logging.warning(f"Keyword UPDATE matched no row for {file_path}; re-inserting.")
+                self._entry_cache.pop(normalized_path, None)
+
+            # No live row (verified against the DB, not just the cache). Autotag and manual
+            # tagging can run before the thumbnail pipeline inserted one, so create a
+            # minimal row; re-reading it caches the dict *with* its 'id' for later updates.
+            width, height = self._guess_media_dimensions(file_path)
+            filename_normalized = os.path.basename(file_path).strip().lower()
+            merged = ", ".join(sorted(set(keyword_list)))
+            new_row = dict(
+                filename=filename_normalized,
+                file_path=normalized_path,
+                width=width,
+                height=height,
+                keywords=merged,
+                rating=0,
+                is_cached=False,
+            )
+            self.table.upsert(new_row, keys=["file_path"])
+            self._entry_cache[normalized_path] = self.table.find_one(file_path=normalized_path)
+            logging.info(f"Inserted keywords for new DB entry {file_path}: {merged}")
 
         except Exception as e:
             logging.error(f"Error updating keywords for {file_path}: {e}")
+
+    def _get_live_record(self, normalized_path: str) -> dict | None:
+        """Return the cached row, re-checking the DB when the cache holds None.
+
+        get_entries_bulk() caches None for files the grid saw before any row existed, and
+        other writers (upserts) do not always invalidate it. Trusting that None made
+        update_keywords() take the insert path and overwrite the real row's keywords,
+        rating, width and is_cached.
+        """
+        record = self._get_cached_entry(normalized_path)
+        if record is None:
+            record = self.table.find_one(file_path=normalized_path)
+            if record is not None:
+                self._entry_cache[normalized_path] = record
+        return record
+
+    def _update_record(self, record: dict) -> int:
+        """Persist a row dict by primary key when known, else by file_path.
+
+        Returns the number of rows updated so callers can detect a silent no-op.
+        """
+        key = "id" if record.get("id") is not None else "file_path"
+        return int(self.table.update(record, [key], return_count=True) or 0)
 
     @staticmethod
     def _split_keywords(raw):
@@ -484,6 +564,34 @@ class Database:
 
 
 
+    def remove_entries_under_folder(self, folder_path: str):
+        """Delete the folder row and every row beneath it in one transaction.
+
+        Replaces an os.walk + per-file remove_entry loop (one commit per file, and blind to
+        files already removed from disk). Caches are pruned to match.
+        """
+        try:
+            root = self.normalize_path(folder_path)
+            p_lo, p_hi = self._folder_prefix_bounds(folder_path)
+            self.db.begin()
+            try:
+                self.db.query(
+                    "DELETE FROM files WHERE file_path = :root "
+                    "OR (file_path >= :p_lo AND file_path < :p_hi)",
+                    root=root, p_lo=p_lo, p_hi=p_hi,
+                )
+                self.db.commit()
+            except Exception:
+                self.db.rollback()
+                raise
+            for key in [k for k in self._entry_cache if k == root or k.startswith(p_lo)]:
+                self._entry_cache.pop(key, None)
+            self._cached_paths_set.difference_update(
+                {p for p in self._cached_paths_set if p == root or p.startswith(p_lo)}
+            )
+        except Exception as e:
+            logging.error(f"Error removing entries under folder {folder_path}: {e}")
+
     def remove_entry(self, file_path):
         try:
             file_path = self.normalize_path(file_path)
@@ -532,9 +640,13 @@ class Database:
         norm_path = self.normalize_path(file_path)
         self.table.upsert(dict(file_path=norm_path, is_cached=status), ['file_path'])
         # Update row cache in-place
-        cached = self._entry_cache.get(norm_path)
-        if cached is not None:
-            cached['is_cached'] = status
+        if norm_path in self._entry_cache:
+            cached = self._entry_cache[norm_path]
+            if cached is not None:
+                cached['is_cached'] = status
+            else:
+                # The upsert may have just created the row; a cached None would hide it.
+                del self._entry_cache[norm_path]
         # Update the fast folder-cached set
         if status:
             self._cached_paths_set.add(norm_path)
@@ -580,8 +692,7 @@ class Database:
             video_count, image_count, ratings (sorted unique ints > 0),
             keywords (comma-separated top by frequency), extra_keyword_count (tags not shown).
         """
-        norm = self.normalize_path(folder_path)
-        prefix = norm + os.sep
+        p_lo, p_hi = self._folder_prefix_bounds(folder_path)
         video_ext = {e.lower() for e in video_extensions}
         image_ext = {e.lower() for e in image_extensions}
 
@@ -591,8 +702,11 @@ class Database:
         kw_counter: Counter[str] = Counter()
 
         try:
-            q = "SELECT file_path, rating, keywords FROM files WHERE file_path LIKE :p"
-            rows = self.db.query(q, p=prefix + "%")
+            q = (
+                "SELECT file_path, rating, keywords FROM files "
+                "WHERE file_path >= :p_lo AND file_path < :p_hi"
+            )
+            rows = self.db.query(q, p_lo=p_lo, p_hi=p_hi)
             for row in rows:
                 fp = row.get("file_path") or ""
                 _, ext = os.path.splitext(fp.lower())
@@ -820,7 +934,9 @@ class Database:
 
     def _path_prefix_sql(self, path_prefix, params: dict):
         """
-        Build ``AND file_path LIKE :path_prefix ESCAPE '\\'`` when a scope is set.
+        Build an index-friendly ``AND file_path >= :path_lo AND file_path < :path_hi`` range
+        when a scope is set (LIKE with a bound parameter cannot use the file_path index).
+        Escaping is unnecessary: a range has no wildcards.
 
         Returns (sql_fragment, updated_params). Fragment is '' when scope is unused.
         """
@@ -828,8 +944,10 @@ class Database:
         if not prefix:
             return "", params
         params = dict(params)
-        params["path_prefix"] = self._escape_like_literal(prefix) + "%"
-        return " AND file_path LIKE :path_prefix ESCAPE '\\'", params
+        p_lo, p_hi = self._folder_prefix_bounds(prefix)
+        params["path_lo"] = p_lo
+        params["path_hi"] = p_hi
+        return " AND file_path >= :path_lo AND file_path < :path_hi", params
 
     def _text_search_columns(self, search_param: str, valid_columns: list) -> list:
         """Columns used for text search. ``all_fields`` is limited to text-ish fields."""

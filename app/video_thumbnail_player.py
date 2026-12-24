@@ -1360,6 +1360,9 @@ class VideoThumbnailPlayer(
                 return False
 
             try:
+                # Preview VLC / image viewers keep the file open; os.rename fails with
+                # WinError 32 unless handles are dropped first.
+                self.release_handles_for_path(old_path)
                 os.rename(old_path, new_path)
                 logging.info("Renamed: %s -> %s", old_path, new_path)
 
@@ -1854,7 +1857,65 @@ class VideoThumbnailPlayer(
                 except Exception as e:
                     logging.debug("[Delete] image viewer handle release: %s", e)
 
- 
+
+    def release_handles_for_path(self, path: str) -> None:
+        """
+        Release VLC / viewer file handles before rename, move or delete of a file *or folder*.
+
+        Windows refuses os.rename / SHFileOperation / rmtree while a preview VLC Media or an
+        image viewer still holds a file open. Files reuse prepare_file_deletion_release_handles;
+        directories need a prefix check because the open file may be any descendant.
+        """
+        if not path:
+            return
+        if not os.path.isdir(path):
+            self.prepare_file_deletion_release_handles(path)
+            return
+
+        def _n(p):
+            try:
+                return os.path.normcase(os.path.normpath(os.path.abspath(p)))
+            except Exception:
+                return os.path.normcase(os.path.normpath(p))
+
+        root = _n(path)
+
+        def _is_under(p) -> bool:
+            if not p:
+                return False
+            pn = _n(p)
+            return pn == root or pn.startswith(root + os.sep)
+
+        try:
+            self.stop_preview()
+        except Exception as e:
+            logging.debug("[Release] stop_preview failed: %s", e)
+
+        cv = getattr(self, "current_video_window", None)
+        if cv and _is_under(getattr(cv, "video_path", None)):
+            try:
+                cv.cleanup()
+            except Exception:
+                pass
+            self.current_video_window = None
+
+        iv = getattr(self, "current_image_window", None)
+        if iv and _is_under(getattr(iv, "image_path", None)):
+            closer = getattr(iv, "_do_close", None)
+            try:
+                if callable(closer):
+                    closer()
+                else:
+                    iv.release_image_file_handles(iv.image_path)
+            except Exception as e:
+                logging.debug("[Release] image viewer close failed: %s", e)
+            self.current_image_window = None
+
+        if os.name == "nt":
+            # Same release window as the single-file path: let libVLC close its handles.
+            time.sleep(0.35)
+        gc.collect()
+
     def confirm_delete_item(self, item_ids=None, paths=None, from_image_viewer=None):
         """
         Confirm and delete files/folders; refresh grid, tree, DB, and folder watcher.
@@ -2208,23 +2269,42 @@ class VideoThumbnailPlayer(
             - delete_to_trash=False: permanent delete (current behavior)
             """
             use_trash = bool(getattr(self, "delete_to_trash", True))
+            # Handles must be released before *either* path: the Recycle Bin move fails
+            # with WinError 32 on a locked file just like a permanent delete does.
+            self.release_handles_for_path(path)
+            gc.collect()
+
             if use_trash:
-                try:
-                    _delete_via_recycle_bin(path)
-                    return None
-                except Exception as e:
-                    logging.warning(
-                        "[Delete] Recycle Bin unavailable, falling back to permanent delete for %s: %s",
-                        path,
-                        e,
-                    )
+                # Data safety: the user asked for the Recycle Bin, so never silently turn a
+                # failed send2trash into a permanent delete. Retry briefly for transient
+                # locks, then surface the error to the caller.
+                attempts = 4
+                for attempt in range(attempts):
+                    try:
+                        _delete_via_recycle_bin(path)
+                        return None
+                    except Exception as e:
+                        w = getattr(e, "winerror", None)
+                        locked = isinstance(e, PermissionError) or w in (32, 5)
+                        if locked and attempt + 1 < attempts:
+                            logging.warning(
+                                "[Delete] Recycle Bin move locked (attempt %d/%d) for %s: %s",
+                                attempt + 1, attempts, path, e,
+                            )
+                            self.release_handles_for_path(path)
+                            gc.collect()
+                            time.sleep(0.4)
+                            continue
+                        logging.error(
+                            "[Delete] Recycle Bin failed for %s (no permanent fallback): %s",
+                            path, e,
+                        )
+                        raise
 
             if os.path.isdir(path):
                 shutil.rmtree(path)
                 return None
 
-            self.prepare_file_deletion_release_handles(path)
-            gc.collect()
             return _unlink_file_with_retry(
                 path, is_video=path.lower().endswith(VIDEO_FORMATS)
             )
@@ -2547,20 +2627,9 @@ class VideoThumbnailPlayer(
 
     def remove_database_entries_for_folder(self, folder_path):
         try:
-            # Loop through all items in the folder and remove database entries
-            for root, dirs, files in os.walk(folder_path):
-                for file in files:
-                    file_path = os.path.join(root, file)
-                    self.database.remove_entry(file_path)
-                    # logging.info(f"Removed database entry for {file_path}")
-                for dir in dirs:
-                    dir_path = os.path.join(root, dir)
-                    self.database.remove_entry(dir_path)
-                    # logging.info(f"Removed database entry for {dir_path}")
-                    
-            # Finally, remove the entry for the folder itself
-            self.database.remove_entry(folder_path)
-            # logging.info(f"Removed database entry for {folder_path}")
+            # One transactional range DELETE instead of an os.walk + per-file remove_entry
+            # loop (which is O(n) commits and also misses rows when the folder is already gone).
+            self.database.remove_entries_under_folder(folder_path)
         except Exception as e:
             logging.info(f"Error removing database entries for folder {folder_path}: {e}")
 
@@ -5696,12 +5765,13 @@ class VideoThumbnailPlayer(
         # 🔧 NEW: Lazy init VLC instance if needed
         if not getattr(self.info_panel.preview_player, "instance", None):
             logging.info("[INFO] Initializing VLC instance for preview_player...")
+            # apply_preferences() already builds the instance + player; creating them a
+            # second time would orphan the first libVLC pair. _ensure_vlc_player() is a
+            # no-op when both exist and only fills in whatever is missing.
             self.info_panel.preview_player.apply_preferences()
-            self.info_panel.preview_player.instance = self.info_panel.preview_player.create_vlc_instance()
-            if not self.info_panel.preview_player.instance:
+            if not self.info_panel.preview_player._ensure_vlc_player():
                 logging.info("[ERROR] Failed to create VLC instance for preview_player.")
                 return
-            self.info_panel.preview_player.player = self.info_panel.preview_player.instance.media_player_new()
             self.info_panel.preview_player._ensure_preview_muted()
 
 

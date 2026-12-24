@@ -831,8 +831,24 @@ class InfoPanelFrame(ctk.CTkFrame):
                     frame.pack(expand=True, fill="both")
 
                 if media is not None:
+                    # Drop the previous preview Media first so Windows closes its file handle
+                    # before a new clip is attached (set_media alone leaves the old one open).
+                    try:
+                        self.preview_player._release_current_media(
+                            detach_hwnd=False, wait_stop=False
+                        )
+                    except Exception as rel_err:
+                        logging.debug("[Preview] previous media release failed: %s", rel_err)
                     self.preview_player.player.set_media(media)
-                    frame.update()
+                    # set_media() retains its own reference and vlc.Media.__del__ is None,
+                    # so our creation reference must be released explicitly or it leaks.
+                    try:
+                        media.release()
+                    except Exception:
+                        pass
+                    # update_idletasks() maps the frame without dispatching arbitrary events
+                    # (a full update() re-enters Tk handlers while VLC is being attached).
+                    frame.update_idletasks()
                     embed_vlc_window(self.preview_player.player, frame.winfo_id())
                     pp = self.preview_player
                     pp._ensure_preview_muted()
