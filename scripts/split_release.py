@@ -36,6 +36,9 @@ HEAVY_PREFIXES = (
     "safetensors/",
     "nvidia/",
     "triton/",
+    # Spandrel belongs in the optional GPU pack, never VibePlayer-base.zip.
+    "spandrel/",
+    "spandrel_extra_arches/",
 )
 
 HEAVY_NAME_PARTS = (

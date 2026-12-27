@@ -192,10 +192,16 @@ def _apply_windows_immersive_dark_titlebar(widget):
     if sys.platform != "win32":
         return
     try:
-        widget.update_idletasks()
+        # update_idletasks() is only needed to force HWND creation; running it
+        # unconditionally flushes the whole idle queue on every call.
+        if int(widget.winfo_id() or 0) == 0:
+            widget.update_idletasks()
         wid = int(widget.winfo_id())
         GA_ROOT = 2
         hwnd = ctypes.windll.user32.GetAncestor(wid, GA_ROOT) or wid
+        # DWM attribute is per-HWND and sticky; skip repeat calls for the same root.
+        if getattr(widget, "_dark_titlebar_hwnd", None) == hwnd:
+            return
         DWMWA_USE_IMMERSIVE_DARK_MODE = 20
         use_dark = ctypes.c_int(1)
         ctypes.windll.dwmapi.DwmSetWindowAttribute(
@@ -204,6 +210,7 @@ def _apply_windows_immersive_dark_titlebar(widget):
             ctypes.byref(use_dark),
             ctypes.sizeof(use_dark),
         )
+        widget._dark_titlebar_hwnd = hwnd
     except Exception:
         logging.debug("Immersive dark title bar could not be applied.", exc_info=True)
 
@@ -1086,7 +1093,9 @@ class VideoThumbnailPlayer(
         if sys.platform != "win32":
             return
         try:
-            self.update_idletasks()
+            # Only force HWND creation when it does not exist yet (retry loop below).
+            if int(self.winfo_id() or 0) == 0:
+                self.update_idletasks()
             wid = int(self.winfo_id())
             if wid == 0:
                 if _attempt < 10:
@@ -1351,6 +1360,9 @@ class VideoThumbnailPlayer(
                 return False
 
             try:
+                # Preview VLC / image viewers keep the file open; os.rename fails with
+                # WinError 32 unless handles are dropped first.
+                self.release_handles_for_path(old_path)
                 os.rename(old_path, new_path)
                 logging.info("Renamed: %s -> %s", old_path, new_path)
 
@@ -1824,13 +1836,9 @@ class VideoThumbnailPlayer(
         except Exception:
             pass
 
-        tc = getattr(self.thumbnail_cache, "cache", None)
-        if tc:
+        if getattr(self, "thumbnail_cache", None) is not None:
             try:
-                for key in list(tc.keys()):
-                    base = str(key).split("\x00", 1)[0]
-                    if _n(base) == target:
-                        tc.pop(key, None)
+                self.thumbnail_cache.discard_path(file_path)
             except Exception:
                 pass
 
@@ -1845,7 +1853,65 @@ class VideoThumbnailPlayer(
                 except Exception as e:
                     logging.debug("[Delete] image viewer handle release: %s", e)
 
- 
+
+    def release_handles_for_path(self, path: str) -> None:
+        """
+        Release VLC / viewer file handles before rename, move or delete of a file *or folder*.
+
+        Windows refuses os.rename / SHFileOperation / rmtree while a preview VLC Media or an
+        image viewer still holds a file open. Files reuse prepare_file_deletion_release_handles;
+        directories need a prefix check because the open file may be any descendant.
+        """
+        if not path:
+            return
+        if not os.path.isdir(path):
+            self.prepare_file_deletion_release_handles(path)
+            return
+
+        def _n(p):
+            try:
+                return os.path.normcase(os.path.normpath(os.path.abspath(p)))
+            except Exception:
+                return os.path.normcase(os.path.normpath(p))
+
+        root = _n(path)
+
+        def _is_under(p) -> bool:
+            if not p:
+                return False
+            pn = _n(p)
+            return pn == root or pn.startswith(root + os.sep)
+
+        try:
+            self.stop_preview()
+        except Exception as e:
+            logging.debug("[Release] stop_preview failed: %s", e)
+
+        cv = getattr(self, "current_video_window", None)
+        if cv and _is_under(getattr(cv, "video_path", None)):
+            try:
+                cv.cleanup()
+            except Exception:
+                pass
+            self.current_video_window = None
+
+        iv = getattr(self, "current_image_window", None)
+        if iv and _is_under(getattr(iv, "image_path", None)):
+            closer = getattr(iv, "_do_close", None)
+            try:
+                if callable(closer):
+                    closer()
+                else:
+                    iv.release_image_file_handles(iv.image_path)
+            except Exception as e:
+                logging.debug("[Release] image viewer close failed: %s", e)
+            self.current_image_window = None
+
+        if os.name == "nt":
+            # Same release window as the single-file path: let libVLC close its handles.
+            time.sleep(0.35)
+        gc.collect()
+
     def confirm_delete_item(self, item_ids=None, paths=None, from_image_viewer=None):
         """
         Confirm and delete files/folders; refresh grid, tree, DB, and folder watcher.
@@ -2112,13 +2178,8 @@ class VideoThumbnailPlayer(
                                     pass
 
                 try:
-                    if hasattr(self, "thumbnail_cache") and hasattr(self.thumbnail_cache, "cache"):
-                        self.thumbnail_cache.cache.pop(path, None)
-                        self.thumbnail_cache.cache.pop(os.path.normcase(os.path.normpath(path)), None)
-                        fps = getattr(self.thumbnail_cache, "fingerprints", None)
-                        if isinstance(fps, dict):
-                            fps.pop(path, None)
-                            fps.pop(os.path.normcase(os.path.normpath(path)), None)
+                    if getattr(self, "thumbnail_cache", None) is not None:
+                        self.thumbnail_cache.discard_path(path)
                 except Exception:
                     pass
 
@@ -2199,23 +2260,42 @@ class VideoThumbnailPlayer(
             - delete_to_trash=False: permanent delete (current behavior)
             """
             use_trash = bool(getattr(self, "delete_to_trash", True))
+            # Handles must be released before *either* path: the Recycle Bin move fails
+            # with WinError 32 on a locked file just like a permanent delete does.
+            self.release_handles_for_path(path)
+            gc.collect()
+
             if use_trash:
-                try:
-                    _delete_via_recycle_bin(path)
-                    return None
-                except Exception as e:
-                    logging.warning(
-                        "[Delete] Recycle Bin unavailable, falling back to permanent delete for %s: %s",
-                        path,
-                        e,
-                    )
+                # Data safety: the user asked for the Recycle Bin, so never silently turn a
+                # failed send2trash into a permanent delete. Retry briefly for transient
+                # locks, then surface the error to the caller.
+                attempts = 4
+                for attempt in range(attempts):
+                    try:
+                        _delete_via_recycle_bin(path)
+                        return None
+                    except Exception as e:
+                        w = getattr(e, "winerror", None)
+                        locked = isinstance(e, PermissionError) or w in (32, 5)
+                        if locked and attempt + 1 < attempts:
+                            logging.warning(
+                                "[Delete] Recycle Bin move locked (attempt %d/%d) for %s: %s",
+                                attempt + 1, attempts, path, e,
+                            )
+                            self.release_handles_for_path(path)
+                            gc.collect()
+                            time.sleep(0.4)
+                            continue
+                        logging.error(
+                            "[Delete] Recycle Bin failed for %s (no permanent fallback): %s",
+                            path, e,
+                        )
+                        raise
 
             if os.path.isdir(path):
                 shutil.rmtree(path)
                 return None
 
-            self.prepare_file_deletion_release_handles(path)
-            gc.collect()
             return _unlink_file_with_retry(
                 path, is_video=path.lower().endswith(VIDEO_FORMATS)
             )
@@ -2538,20 +2618,9 @@ class VideoThumbnailPlayer(
 
     def remove_database_entries_for_folder(self, folder_path):
         try:
-            # Loop through all items in the folder and remove database entries
-            for root, dirs, files in os.walk(folder_path):
-                for file in files:
-                    file_path = os.path.join(root, file)
-                    self.database.remove_entry(file_path)
-                    # logging.info(f"Removed database entry for {file_path}")
-                for dir in dirs:
-                    dir_path = os.path.join(root, dir)
-                    self.database.remove_entry(dir_path)
-                    # logging.info(f"Removed database entry for {dir_path}")
-                    
-            # Finally, remove the entry for the folder itself
-            self.database.remove_entry(folder_path)
-            # logging.info(f"Removed database entry for {folder_path}")
+            # One transactional range DELETE instead of an os.walk + per-file remove_entry
+            # loop (which is O(n) commits and also misses rows when the folder is already gone).
+            self.database.remove_entries_under_folder(folder_path)
         except Exception as e:
             logging.info(f"Error removing database entries for folder {folder_path}: {e}")
 
@@ -3054,12 +3123,8 @@ class VideoThumbnailPlayer(
                         exc_info=True,
                     )
                 try:
-                    cache = getattr(getattr(self, "thumbnail_cache", None), "cache", None)
-                    if isinstance(cache, dict):
-                        for key in list(cache.keys()):
-                            base = str(key).split("\x00", 1)[0]
-                            if os.path.normcase(os.path.normpath(base)) == norm_parent:
-                                cache.pop(key, None)
+                    if getattr(self, "thumbnail_cache", None) is not None:
+                        self.thumbnail_cache.discard_path(parent)
                 except Exception:
                     logging.debug(
                         "[FolderPreview] invalidate memory pop failed for %s",
@@ -3866,7 +3931,7 @@ class VideoThumbnailPlayer(
     
      #ONLY FOR TESTIN  OR DEBUG - for quickly run plugin
     def run_plugin_by_name(self, plugin_name):
-        plugin = self.plugin_manager.plugins.get(plugin_name)
+        plugin = self.plugin_manager.get_plugin(plugin_name)
         if not plugin:
             logging.info(f"Plugin {plugin_name} not found.")
             return
@@ -4885,12 +4950,36 @@ class VideoThumbnailPlayer(
 
 
 
+    def _query_drive_volume_labels(self, drives=None) -> dict[str, str]:
+        """Query Win32 volume labels once per drive for populate_tree()."""
+        labels: dict[str, str] = {}
+        if win32api is None:
+            return labels
+        if drives is None:
+            drives = self.get_available_drives()
+        for drive in drives:
+            try:
+                labels[drive] = str(win32api.GetVolumeInformation(drive)[0] or "")
+            except Exception:
+                # Optical or unready drives can raise here.
+                labels[drive] = ""
+        return labels
+
     def populate_tree(self):
         # Ensure tree is populated first
-        first_item = self.tree.get_children()[0] if self.tree.get_children() else None
+        existing_children = self.tree.get_children("")
+        first_item = existing_children[0] if existing_children else None
         if first_item:
             self.tree.focus(first_item)
             self.tree.selection_set(first_item)
+
+        # Track existing root paths so repeated populate_tree() calls (e.g.
+        # refresh_tree_view fallback) never insert duplicate top-level nodes.
+        existing_roots: set[str] = set()
+        for child_id in existing_children:
+            vals = self.tree.item(child_id, "values")
+            if vals and vals[0]:
+                existing_roots.add(os.path.normcase(os.path.normpath(str(vals[0]))))
 
         user_profile = os.path.expanduser("~")
         special_folders = {
@@ -4901,8 +4990,13 @@ class VideoThumbnailPlayer(
             "Videos": os.path.join(user_profile, "Videos"),
         }
 
+        # Query drive list and Win32 volume labels once for both Google Drive
+        # detection and drive filtering so we do not hit GetVolumeInformation twice.
+        drives = self.get_available_drives()
+        drive_volumes = self._query_drive_volume_labels(drives)
+
         # Try to locate Google Drive and add it to the list
-        gdrive_path = self.find_google_drive_path()
+        gdrive_path = self.find_google_drive_path(drive_volumes=drive_volumes)
         if gdrive_path:
             special_folders["Google Drive"] = gdrive_path
 
@@ -4911,6 +5005,11 @@ class VideoThumbnailPlayer(
         # continuing — keeps the UI responsive while the tree is built.
         for name, path in special_folders.items():
             if os.path.exists(path):
+                norm_path = os.path.normcase(os.path.normpath(path))
+                if norm_path in existing_roots:
+                    continue
+                existing_roots.add(norm_path)
+
                 icon = self.folder_treeicon
                 if name == "Google Drive":
                     icon = self.google_icon
@@ -4932,19 +5031,17 @@ class VideoThumbnailPlayer(
                 # Defer sub-directory scan so the node appears in the UI immediately
                 self.after(0, lambda rn=root_node, p=path: self.process_directory(rn, p))
 
-        # get_available_drives uses win32api on Windows (instant) instead of os.popen
-        drives = self.get_available_drives()
         for drive in drives:
             # Skip any drive that is actually Google Drive (already added above)
-            if win32api is not None:
-                try:
-                    volume_name = win32api.GetVolumeInformation(drive)[0]
-                    if "google drive" in volume_name.lower():
-                        continue
-                except Exception:
-                    pass
+            if "google drive" in drive_volumes.get(drive, "").lower():
+                continue
 
             if os.path.exists(drive):
+                norm_drive = os.path.normcase(os.path.normpath(drive))
+                if norm_drive in existing_roots:
+                    continue
+                existing_roots.add(norm_drive)
+
                 path_hash = self.get_path_hash(drive)
                 root_node = self._tree_insert('', 'end', text=self.pad_label(drive), image=self.hdd_icon, open=False, values=(drive, path_hash))
                 # Defer sub-directory scan so each drive node appears immediately
@@ -4952,12 +5049,14 @@ class VideoThumbnailPlayer(
         
 
 
-    def find_google_drive_path(self):
+    def find_google_drive_path(self, drive_volumes: dict[str, str] | None = None):
         # Method 1: virtual drive letter (most common; Windows only)
-        if win32api is not None:
-            drives = win32api.GetLogicalDriveStrings()
-            drives = drives.split('\000')[:-1]
-            for drive in drives:
+        if drive_volumes is not None:
+            for drive, volume_name in drive_volumes.items():
+                if "google drive" in (volume_name or "").lower():
+                    return os.path.join(drive, "My Drive")
+        elif win32api is not None:
+            for drive in self.get_available_drives():
                 try:
                     volume_name = win32api.GetVolumeInformation(drive)[0]
                     if "google drive" in volume_name.lower():
@@ -5170,11 +5269,11 @@ class VideoThumbnailPlayer(
             logging.info("[DEBUG] No file selected or is a folder, not opening player.")
             return
 
-        # Stop preview in InfoPanel
+        # Stop preview in InfoPanel (non-blocking; file stays on disk)
         try:
             if hasattr(self, "info_panel") and self.info_panel is not None:
                 if hasattr(self.info_panel, "stop_video_preview"):
-                    self.info_panel.stop_video_preview()
+                    self.info_panel.stop_video_preview(wait=False)
                 elif hasattr(self.info_panel, "preview_player") and self.info_panel.preview_player:
                     self.info_panel.preview_player.stop_video()
                 logging.info("[DEBUG] Preview player stopped before opening main player.")
@@ -5199,7 +5298,7 @@ class VideoThumbnailPlayer(
         # Not a thumbnail or its child:
         if not hasattr(widget, "file_path"):
             logging.info("[DEBUG] Clicked empty canvas, stopping preview.")
-            self.stop_preview()
+            self.stop_preview(wait=False)
             # (Optional: clear all thumbnail selection)
             # self.clear_selection()
 
@@ -5214,13 +5313,14 @@ class VideoThumbnailPlayer(
         if hasattr(self, "info_panel") and self.info_panel is not None:
             if hasattr(self.info_panel, "cancel_pending_preview"):
                 self.info_panel.cancel_pending_preview()
-        self.stop_preview()
+        self.stop_preview(wait=False)
 
-    def stop_preview(self):
+    def stop_preview(self, *, wait: bool = True):
         """
         Note: Safely stops any running preview (video or image).
         It first checks if the necessary objects exist and are not None before
         attempting to perform any actions on them.
+        ``wait=False`` avoids blocking the UI thread on libVLC stop during navigation.
         """
         # First, a safety check to ensure the info_panel itself exists.
         if not hasattr(self, "info_panel") or self.info_panel is None:
@@ -5237,7 +5337,7 @@ class VideoThumbnailPlayer(
         if hasattr(self.info_panel, "preview_player") and self.info_panel.preview_player is not None:
             try:
                 if hasattr(self.info_panel, "stop_video_preview"):
-                    self.info_panel.stop_video_preview()
+                    self.info_panel.stop_video_preview(wait=wait)
                 else:
                     self.info_panel.preview_player.stop_video()
                 logging.info("Video preview stopped successfully.")
@@ -5628,11 +5728,11 @@ class VideoThumbnailPlayer(
         is_video = file_path.lower().endswith(VIDEO_FORMATS)
         is_image = file_path.lower().endswith(IMAGE_FORMATS)
 
-        # Safely stop any running preview before opening the main player.
+        # Safely stop any running preview before opening the main player (non-blocking).
         if hasattr(self, "info_panel") and self.info_panel is not None:
             try:
                 if hasattr(self.info_panel, "stop_video_preview"):
-                    self.info_panel.stop_video_preview()
+                    self.info_panel.stop_video_preview(wait=False)
                 elif getattr(self.info_panel, "preview_player", None):
                     self.info_panel.preview_player.stop_video()
             except Exception as e:
@@ -5687,12 +5787,13 @@ class VideoThumbnailPlayer(
         # 🔧 NEW: Lazy init VLC instance if needed
         if not getattr(self.info_panel.preview_player, "instance", None):
             logging.info("[INFO] Initializing VLC instance for preview_player...")
+            # apply_preferences() already builds the instance + player; creating them a
+            # second time would orphan the first libVLC pair. _ensure_vlc_player() is a
+            # no-op when both exist and only fills in whatever is missing.
             self.info_panel.preview_player.apply_preferences()
-            self.info_panel.preview_player.instance = self.info_panel.preview_player.create_vlc_instance()
-            if not self.info_panel.preview_player.instance:
+            if not self.info_panel.preview_player._ensure_vlc_player():
                 logging.info("[ERROR] Failed to create VLC instance for preview_player.")
                 return
-            self.info_panel.preview_player.player = self.info_panel.preview_player.instance.media_player_new()
             self.info_panel.preview_player._ensure_preview_muted()
 
 
@@ -5768,17 +5869,18 @@ class VideoThumbnailPlayer(
             self.after_cancel(self._preview_timer)
             self._preview_timer = None
 
-        # Stop VLC preview
-        self.stop_preview()
+        # Stop VLC preview without blocking the UI thread
+        self.stop_preview(wait=False)
 
         # Hide VLC video_window first, then fix layout
         if getattr(self.info_panel, "preview_player", None):
             try:
-                vw = self.info_panel.preview_player.video_window
+                pp = self.info_panel.preview_player
+                vw = pp.video_window
                 vw.pack_forget()
-                # Detach VLC from hwnd so it stops drawing
-                if getattr(self.info_panel.preview_player, "player", None):
-                    embed_vlc_window(self.info_panel.preview_player.player, 0)
+                # Detach VLC from hwnd only when an async stop is not already in flight.
+                if hasattr(pp, "_safe_clear_hwnd"):
+                    pp._safe_clear_hwnd()
             except Exception:
                 pass
 

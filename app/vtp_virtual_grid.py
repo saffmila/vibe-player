@@ -1226,7 +1226,12 @@ class VtpVirtualGridMixin:
             return photo
         if not self.memory_cache:
             return None
-        cached = thumbnail_cache.get(file_path, memory_cache=self.memory_cache)
+        cached = thumbnail_cache.get(
+            file_path,
+            memory_cache=self.memory_cache,
+            verify_stat=False,
+            expected_size=tuple(self.thumbnail_size),
+        )
         if cached is None:
             return None
         source = getattr(cached, "_light_image", None)
@@ -2035,12 +2040,22 @@ class VtpVirtualGridMixin:
         if has_media and self.memory_cache:
             nprev = int(getattr(self, "vg_wide_preview_count", 5))
             wide_key = self._vg_wide_cache_key(file_path, nprev)
-            cached = thumbnail_cache.get(wide_key, memory_cache=self.memory_cache)
+            cached = thumbnail_cache.get(
+                wide_key, memory_cache=self.memory_cache, verify_stat=False
+            )
             if cached is None:
                 # Backwards compatibility with older cache key
-                cached = thumbnail_cache.get(file_path + "\x00wide\x00n=" + str(nprev), memory_cache=self.memory_cache)
+                cached = thumbnail_cache.get(
+                    file_path + "\x00wide\x00n=" + str(nprev),
+                    memory_cache=self.memory_cache,
+                    verify_stat=False,
+                )
             if cached is None:
-                cached = thumbnail_cache.get(file_path + "\x00wide", memory_cache=self.memory_cache)
+                cached = thumbnail_cache.get(
+                    file_path + "\x00wide",
+                    memory_cache=self.memory_cache,
+                    verify_stat=False,
+                )
             # Never fall back to plain file_path: after Standard view that key is the 2x2 folder composite,
             # which then fills the wide strip and looks like "standard folder" instead of a filmstrip.
             if cached is not None:
@@ -2568,7 +2583,12 @@ class VtpVirtualGridMixin:
         item.pop("_photo", None)
         item.pop("_photo_cache_key", None)
         if self.memory_cache:
-            thumbnail_cache.set(folder_path, thumb, memory_cache=self.memory_cache)
+            thumbnail_cache.set(
+                folder_path,
+                thumb,
+                memory_cache=self.memory_cache,
+                size=self.thumbnail_size,
+            )
             self._vg_apply_generated_thumb(folder_path)
             logging.debug("[FolderPreview] applied via memory cache path=%s", folder_path)
             return
@@ -2633,10 +2653,20 @@ class VtpVirtualGridMixin:
                     continue
                 nprev = int(getattr(self, "vg_wide_preview_count", 5))
                 wide_key = self._vg_wide_cache_key(fp, nprev)
-                cached = thumbnail_cache.get(wide_key, memory_cache=self.memory_cache)
+                cached = thumbnail_cache.get(
+                    wide_key, memory_cache=self.memory_cache, verify_stat=False
+                )
                 if cached is None or self._vg_wide_strip_is_stale(fp, wide_key):
                     items_to_generate.append(item)
-            elif thumbnail_cache.get(fp, memory_cache=self.memory_cache) is None:
+            elif (
+                thumbnail_cache.get(
+                    fp,
+                    memory_cache=self.memory_cache,
+                    verify_stat=False,
+                    expected_size=tuple(self.thumbnail_size),
+                )
+                is None
+            ):
                 items_to_generate.append(item)
 
         if not items_to_generate:
@@ -2763,14 +2793,21 @@ class VtpVirtualGridMixin:
                     )
                 else:
                     try:
-                        img = Image.open("image_icon.png")
+                        with Image.open("image_icon.png") as im:
+                            im.load()
+                            img = im.copy()
                         thumb = ctk.CTkImage(light_image=img, dark_image=img)
                     except Exception:
                         thumb = self._create_corrupted_thumbnail_image(
                             "This file could not be read"
                         )
             if self.memory_cache:
-                thumbnail_cache.set(file_path, thumb, memory_cache=self.memory_cache)
+                thumbnail_cache.set(
+                    file_path,
+                    thumb,
+                    memory_cache=self.memory_cache,
+                    size=self.thumbnail_size,
+                )
             self.after(0, lambda fp=file_path: self._vg_apply_generated_thumb(fp))
         except Exception as e:
             logging.debug("[VGrid] File error %s: %s", file_path, e)
@@ -2791,7 +2828,12 @@ class VtpVirtualGridMixin:
             # Wide mode: do not publish the generic folder.png under file_path — bind falls back to
             # it and flashes the yellow icon before the real preview is ready.
             if basic and self.memory_cache and not self._vg_is_wide:
-                thumbnail_cache.set(file_path, basic, memory_cache=self.memory_cache)
+                thumbnail_cache.set(
+                    file_path,
+                    basic,
+                    memory_cache=self.memory_cache,
+                    size=self.thumbnail_size,
+                )
                 self.after(0, lambda fp=file_path: self._vg_apply_generated_thumb(fp))
 
             if render_id != self._vg_render_id:
@@ -2805,7 +2847,12 @@ class VtpVirtualGridMixin:
                 database=self.database, is_cached=is_cached,
             )
             if composite and self.memory_cache:
-                thumbnail_cache.set(file_path, composite, memory_cache=self.memory_cache)
+                thumbnail_cache.set(
+                    file_path,
+                    composite,
+                    memory_cache=self.memory_cache,
+                    size=self.thumbnail_size,
+                )
                 # Wide strip uses wide_key; refreshing here would show folder+grid then swap again.
                 if not self._vg_is_wide:
                     self.after(0, lambda fp=file_path: self._vg_apply_generated_thumb(fp))
@@ -2818,8 +2865,10 @@ class VtpVirtualGridMixin:
                         file_path, self.widefolder_size, num_thumbnails=nprev)
                     if wide_path:
                         with Image.open(wide_path) as img:
-                            wide_ctk = ctk.CTkImage(
-                                light_image=img.copy(), dark_image=img.copy())
+                            img.load()
+                            wide_img = img.copy()
+                        wide_ctk = ctk.CTkImage(
+                            light_image=wide_img, dark_image=wide_img)
                         wide_key = self._vg_wide_cache_key(file_path, nprev)
                         thumbnail_cache.set(wide_key, wide_ctk,
                                             memory_cache=self.memory_cache)

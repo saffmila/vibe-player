@@ -22,7 +22,6 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image
-from tqdm import tqdm
 
 from app_settings import AppSettings, TaggingSettings
 from image_loader import load_pil_image
@@ -43,7 +42,9 @@ def get_device() -> str:
         return "cpu"
 
 
-device = get_device()
+# Resolved lazily: get_device() imports torch (seconds), which must not run at app startup.
+device: str | None = None
+_ssl_configured = False
 
 torch = None
 autocast = None
@@ -108,7 +109,20 @@ def configure_ssl_certificates() -> None:
         logging.debug("Could not override default SSL context: %s", exc)
 
 
-configure_ssl_certificates()
+def _ensure_runtime_initialized() -> str:
+    """Resolve the torch device and SSL context once, on first real tagging use.
+
+    Done lazily because both import torch/certifi; every code path that reads
+    ``device`` is reached from run_tagging_pipeline, generate_tags_for_folder or
+    load_vit_extra_model, which all call this first.
+    """
+    global device, _ssl_configured
+    if not _ssl_configured:
+        configure_ssl_certificates()
+        _ssl_configured = True
+    if device is None:
+        device = get_device()
+    return device
 
 
 def load_vit_extra_model(settings: TaggingSettings) -> tuple[Any, Any]:
@@ -117,6 +131,7 @@ def load_vit_extra_model(settings: TaggingSettings) -> tuple[Any, Any]:
     import torch as _torch
 
     global vit_model_cache
+    _ensure_runtime_initialized()
     logging.debug("Entered load_vit_extra_model()")
 
     if vit_model_cache is not None:
@@ -925,6 +940,9 @@ def generate_tags_for_folder(folder_path: str | Path, output_json: str | Path) -
     folder_path = Path(folder_path)
     output_json = Path(output_json)
 
+    from tqdm import tqdm  # lazy: only the batch CLI path shows a progress bar
+
+    _ensure_runtime_initialized()
     logging.info("Batch tagging folder: %s", folder_path)
 
     settings = AppSettings.load().tagging
@@ -991,6 +1009,7 @@ TAGS_JSON_PATH = TAGS_DIR / "tags.json"
 
 def run_tagging_pipeline(file_path: str | Path, settings: TaggingSettings) -> list[str]:
     """Load models if needed, apply preset, and return tag strings for one image path."""
+    _ensure_runtime_initialized()
     logging.debug("run_tagging_pipeline: %s", file_path)
     apply_preset_settings(settings)
 

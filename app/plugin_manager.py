@@ -172,16 +172,17 @@ class PluginManager:
         return self._instantiate_if_needed(self.plugins, full_name)
 
     def get_upscale_plugin(self, name: str):
-        """Return an upscale backend by id or module name fragment."""
-        # Prefer exact backend id match after instantiation candidates
+        """Return an upscale backend by id or module name fragment without eager instantiation."""
+        # Match class/instance id first so lazy upscalers are not instantiated just to inspect them.
         for key, entry in list(self.upscale_plugins.items()):
-            instance = self._instantiate_if_needed(self.upscale_plugins, key)
-            if instance is None:
-                continue
-            if getattr(instance, "id", None) == name or name in key:
-                return instance
-        full_name = next((k for k in self.upscale_plugins if name in k), name)
-        return self._instantiate_if_needed(self.upscale_plugins, full_name)
+            if getattr(entry, "id", None) == name:
+                return self._instantiate_if_needed(self.upscale_plugins, key)
+        for key in list(self.upscale_plugins.keys()):
+            if name in key:
+                return self._instantiate_if_needed(self.upscale_plugins, key)
+        if name in self.upscale_plugins:
+            return self._instantiate_if_needed(self.upscale_plugins, name)
+        return None
 
     def list_upscale_plugins(self) -> list:
         """Return instantiated upscale backends (lazy classes are created)."""

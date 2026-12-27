@@ -104,26 +104,80 @@ def _vlc_stop_with_timeout(player, *, timeout_s: float = 1.5) -> bool:
     return False
 
 
-def _vlc_release_chain_in_background(player, instance=None) -> None:
-    """stop → media detach → player.release → instance.release on a daemon thread."""
+def _vlc_release_chain_in_background(player, instance=None) -> threading.Event:
+    """
+    stop -> media detach -> player.release -> instance.release on a daemon thread.
+
+    Returns an Event that is set once ``player.release()`` has completed (and before
+    ``instance.release()``). Destroying the parent Tk HWND before libVLC finishes
+    tearing down its D3D11/DXVA2 video output causes 0xC0000005 access violations.
+    """
+    hwnd_safe = threading.Event()
+    if player is None:
+        hwnd_safe.set()
+        if instance is not None:
+            def _release_only_instance() -> None:
+                try:
+                    instance.release()
+                except Exception as exc:
+                    logging.info("[Cleanup][VLC] orphan instance.release() failed: %s", exc)
+
+            threading.Thread(
+                target=_release_only_instance,
+                name="vlc-release-chain",
+                daemon=True,
+            ).start()
+        return hwnd_safe
 
     def _run() -> None:
         try:
             try:
-                player.stop()
-            except Exception:
-                pass
-            try:
-                m = player.get_media()
-                if m is not None:
-                    player.set_media(None)
-                    m.release()
-            except Exception:
-                pass
-            try:
-                player.release()
-            except Exception:
-                pass
+                vlc_state = getattr(vlc, "State", None)
+                try:
+                    st = player.get_state()
+                except Exception:
+                    st = None
+                ended_states = (
+                    (
+                        vlc_state.Ended,
+                        vlc_state.Stopped,
+                        vlc_state.Error,
+                        vlc_state.NothingSpecial,
+                    )
+                    if vlc_state is not None
+                    else ()
+                )
+                already_ended = st in ended_states
+                if not already_ended:
+                    if vlc_state is not None and st == vlc_state.Paused:
+                        # Unpausing before stop avoids paused D3D11/DXVA2 stop stalls on Windows;
+                        # mute first so resuming for teardown never emits an audio blip.
+                        try:
+                            player.audio_set_mute(True)
+                        except Exception:
+                            pass
+                        try:
+                            player.set_pause(0)
+                        except Exception:
+                            pass
+                    try:
+                        player.stop()
+                    except Exception:
+                        pass
+                try:
+                    m = player.get_media()
+                    if m is not None:
+                        player.set_media(None)
+                        m.release()
+                except Exception:
+                    pass
+                try:
+                    player.release()
+                except Exception:
+                    pass
+            finally:
+                hwnd_safe.set()
+
             if instance is not None:
                 try:
                     instance.release()
@@ -133,6 +187,120 @@ def _vlc_release_chain_in_background(player, instance=None) -> None:
             logging.info("[Cleanup][VLC] background release chain failed: %s", exc)
 
     threading.Thread(target=_run, name="vlc-release-chain", daemon=True).start()
+    return hwnd_safe
+
+
+def _vlc_release_player_in_background(
+    player,
+    instance=None,
+    *,
+    done_event: threading.Event | None = None,
+) -> threading.Event:
+    """Release an already-stopped retired MediaPlayer (and optional Instance) off the UI thread."""
+    done = done_event if done_event is not None else threading.Event()
+
+    def _run() -> None:
+        try:
+            try:
+                if player is not None:
+                    try:
+                        player.release()
+                    except Exception as exc:
+                        logging.info("[Cleanup][VLC] retired player.release() failed: %s", exc)
+            finally:
+                done.set()
+            if instance is not None:
+                try:
+                    instance.release()
+                except Exception as exc:
+                    logging.info("[Cleanup][VLC] retired instance.release() failed: %s", exc)
+        except Exception as exc:
+            logging.info("[Cleanup][VLC] retired release failed: %s", exc)
+
+    threading.Thread(target=_run, name="vlc-release-retired", daemon=True).start()
+    return done
+
+
+class _VlcAsyncStop:
+    """
+    Coordinate background ``player.stop()`` + media detach/release for a single MediaPlayer.
+
+    Why: Calling ``set_media()`` or ``set_hwnd(0)`` while ``libvlc_media_player_stop`` is still
+    running on a background thread deadlocks on libVLC's ``object_lock`` vs Win32 D3D11 HWND
+    messages. If stop exceeds the budget, the caller retires this coordinator and replaces the
+    ``MediaPlayer`` instead of touching the wedged one again.
+    """
+
+    def __init__(self, player) -> None:
+        self.player = player
+        self.done = threading.Event()
+        self.release_done = threading.Event()
+        self.started_mono = time.monotonic()
+        self._lock = threading.Lock()
+        self._retired = False
+        self._release_instance = None
+        self._worker_finished = False
+
+    def start(self) -> None:
+        """Spawn the background stop/media-release thread (dedicated daemon, never UiSpawn)."""
+        player = self.player
+
+        def _run() -> None:
+            try:
+                if player is not None:
+                    try:
+                        player.stop()
+                    except Exception as exc:
+                        logging.info("[Cleanup][VLC] background player.stop() failed: %s", exc)
+                    try:
+                        m = player.get_media()
+                        if m is not None:
+                            player.set_media(None)
+                            m.release()
+                    except Exception as exc:
+                        logging.info("[Cleanup][VLC] background media detach/release failed: %s", exc)
+            finally:
+                with self._lock:
+                    self._worker_finished = True
+                    should_release_player = self._retired
+                    inst_to_release = self._release_instance if self._retired else None
+                    self._release_instance = None
+                self.done.set()
+                if should_release_player:
+                    try:
+                        if player is not None:
+                            try:
+                                player.release()
+                            except Exception as exc:
+                                logging.info("[Cleanup][VLC] retired player.release() failed: %s", exc)
+                    finally:
+                        self.release_done.set()
+                if inst_to_release is not None:
+                    try:
+                        inst_to_release.release()
+                    except Exception as exc:
+                        logging.info("[Cleanup][VLC] retired instance.release() failed: %s", exc)
+
+        threading.Thread(target=_run, name="vlc-stop", daemon=True).start()
+
+    def retire(self, release_instance=None) -> threading.Event:
+        """Mark this player retired so it is released once background stop finishes (or now if done)."""
+        with self._lock:
+            was_retired = self._retired
+            self._retired = True
+            if release_instance is not None:
+                self._release_instance = release_instance
+            already_done = self._worker_finished
+            inst_now = self._release_instance if already_done else None
+            if already_done:
+                self._release_instance = None
+        if already_done and not was_retired:
+            _vlc_release_player_in_background(
+                self.player,
+                inst_now,
+                done_event=self.release_done,
+            )
+        return self.release_done
 
 
 def _dnd_tk_surface(widget):
@@ -491,6 +659,10 @@ class VideoPlayer:
         self._cleaning_up = False
         self._cleanup_done = False
         self._vlc_stop_timed_out = False
+        self._vlc_async_stop = None
+        self._preview_mute_after_ids = []
+        self._embed_audio_after_ids = []
+        self._display_first_frame_pause_after_id = None
         self._media_end_handled_path = None
         self._playlist_advance_in_progress = False
         self._saw_playing_since_media_load = False
@@ -904,8 +1076,182 @@ class VideoPlayer:
             pass
         self.play_video()
 
+    def _cancel_after_id_list(self, attr: str) -> None:
+        vw = getattr(self, "video_window", None)
+        ids = list(getattr(self, attr, []) or [])
+        setattr(self, attr, [])
+        if vw is None or not ids:
+            return
+        for aid in ids:
+            try:
+                if vw.winfo_exists():
+                    vw.after_cancel(aid)
+            except Exception:
+                pass
+
+    def _cancel_playback_timers_for_stop(self) -> None:
+        """Cancel timers that call into libVLC for the current playback session."""
+        vw = getattr(self, "video_window", None)
+        for name in (
+            "_timer_after_id",
+            "_slider_poll_after_id",
+            "_display_first_frame_pause_after_id",
+        ):
+            aid = getattr(self, name, None)
+            setattr(self, name, None)
+            if not aid or vw is None:
+                continue
+            try:
+                if vw.winfo_exists():
+                    vw.after_cancel(aid)
+            except Exception:
+                pass
+        self._cancel_after_id_list("_preview_mute_after_ids")
+        self._cancel_after_id_list("_embed_audio_after_ids")
+        try:
+            self._cancel_broken_decode_checks()
+        except Exception:
+            pass
+
+    def _is_vlc_stop_in_flight(self) -> bool:
+        """True while a background ``player.stop()`` is still running for ``self.player``."""
+        st = getattr(self, "_vlc_async_stop", None)
+        if st is None:
+            return False
+        if st.done.is_set():
+            if self._vlc_async_stop is st:
+                self._vlc_async_stop = None
+            return False
+        return True
+
+    def _begin_async_stop(self, *, detach_hwnd: bool = True) -> _VlcAsyncStop | None:
+        """
+        Start non-blocking libVLC stop + media release without blocking the Tk UI thread.
+
+        Detaches the HWND first while the Tk main loop remains free to pump Win32 D3D11
+        teardown messages, avoiding the ``set_media``/``stop`` AB-BA deadlock on Windows.
+        """
+        self._cancel_playback_timers_for_stop()
+        self.playing = False
+        player = getattr(self, "player", None)
+        if player is None:
+            self._loaded_video_path = None
+            return None
+
+        existing = getattr(self, "_vlc_async_stop", None)
+        if existing is not None:
+            if not existing.done.is_set():
+                return existing
+            self._vlc_async_stop = None
+
+        if detach_hwnd:
+            try:
+                logging.info("[Cleanup][VLC] before detach embed window")
+                embed_vlc_window(player, 0)
+                logging.info("[Cleanup][VLC] after detach embed window")
+            except Exception as e:
+                logging.info("[Cleanup][VLC] detach embed window failed: %s", e)
+
+        try:
+            st = player.get_state()
+        except Exception as e:
+            logging.info("[Cleanup][VLC] player.get_state() failed: %s", e)
+            st = None
+
+        already_ended = st in (
+            vlc.State.Ended,
+            vlc.State.Stopped,
+            vlc.State.Error,
+            vlc.State.NothingSpecial,
+        )
+        if already_ended:
+            # Skip stop() on already-Ended players (often hangs on Windows) and release Media now.
+            try:
+                m = player.get_media()
+                if m is not None:
+                    player.set_media(None)
+                    m.release()
+            except Exception as e:
+                logging.info("[Cleanup][VLC] media detach/release failed: %s", e)
+            self._loaded_video_path = None
+            self._vlc_stop_timed_out = False
+            return None
+
+        if st == vlc.State.Paused:
+            try:
+                player.set_pause(0)
+            except Exception as e:
+                logging.info("[Cleanup][VLC] player.set_pause(0) failed: %s", e)
+
+        state = _VlcAsyncStop(player)
+        self._vlc_async_stop = state
+        self._loaded_video_path = None
+        state.start()
+        return state
+
+    def stop_video_async(self, *, detach_hwnd: bool = True) -> _VlcAsyncStop | None:
+        """Public non-blocking stop helper for interactive UI switches."""
+        return self._begin_async_stop(detach_hwnd=detach_hwnd)
+
+    def _retire_wedged_player(self, *, recreate: bool = True) -> bool:
+        """
+        Abandon a wedged ``MediaPlayer`` whose ``stop()`` timed out and optionally create a fresh one.
+
+        Retires the stuck player in the background so ``set_media`` / ``set_hwnd`` are never
+        called on a player holding libVLC's internal lock.
+        """
+        old_stop = getattr(self, "_vlc_async_stop", None)
+        old_player = getattr(self, "player", None)
+        self._vlc_async_stop = None
+        self.player = None
+        self.playing = False
+        self._loaded_video_path = None
+        self._vlc_stop_timed_out = False
+
+        if old_stop is not None:
+            old_stop.retire()
+        elif old_player is not None:
+            _vlc_release_chain_in_background(old_player, None)
+
+        if not recreate:
+            return True
+
+        if not self.instance:
+            return self._ensure_vlc_player()
+
+        try:
+            self.player = self.instance.media_player_new()
+            if self.embed and getattr(self, "mute_embed", True):
+                self._ensure_preview_muted()
+            elif self.embed:
+                self._ensure_embed_audio()
+            logging.warning("[VLC] Retired wedged MediaPlayer and created a fresh replacement.")
+            return True
+        except Exception as exc:
+            logging.error("[VLC] Failed to create replacement MediaPlayer: %s", exc)
+            self.player = None
+            return False
+
+    def _ensure_player_ready_for_media(self, *, wait_timeout_s: float = 0.8) -> bool:
+        """Ensure ``self.player`` has no in-flight stop before calling ``set_media()``."""
+        st = getattr(self, "_vlc_async_stop", None)
+        if st is not None:
+            if not st.done.is_set():
+                remaining = max(0.05, float(wait_timeout_s) - (time.monotonic() - st.started_mono))
+                st.done.wait(timeout=remaining)
+            if not st.done.is_set():
+                logging.error(
+                    "[VLC] In-flight stop did not finish within %.1fs — retiring wedged MediaPlayer",
+                    wait_timeout_s,
+                )
+                return self._retire_wedged_player(recreate=True)
+            if self._vlc_async_stop is st:
+                self._vlc_async_stop = None
+        return self._ensure_vlc_player()
+
     def _cancel_all_scheduled_callbacks(self) -> None:
         """Cancel Tk after() jobs that touch VLC — otherwise teardown races cause 0xC0000005."""
+        self._cancel_playback_timers_for_stop()
         vw = getattr(self, "video_window", None)
 
         def _cancel_attr(attr: str) -> None:
@@ -921,16 +1267,10 @@ class VideoPlayer:
 
         for name in (
             "_pynput_pump_job",
-            "_timer_after_id",
-            "_slider_poll_after_id",
             "_opening_raise_after_id",
             "_open_full_app_overlay_hide_job",
         ):
             _cancel_attr(name)
-        try:
-            self._cancel_broken_decode_checks()
-        except Exception:
-            pass
 
     def _cancel_broken_decode_checks(self) -> None:
         for aid in getattr(self, "_broken_check_after_ids", []) or []:
@@ -1013,7 +1353,7 @@ class VideoPlayer:
         logging.info("[BrokenOverlay] scheduled probes gen=%s ids=%s", gen, self._broken_check_after_ids)
 
     def _decode_placeholder_probe(self, generation: int, strict: bool = False) -> None:
-        if getattr(self, "_cleaning_up", False):
+        if getattr(self, "_cleaning_up", False) or self._is_vlc_stop_in_flight():
             return
         if generation != getattr(self, "_broken_decode_check_gen", 0):
             return
@@ -1228,21 +1568,27 @@ class VideoPlayer:
     
     def on_focus_in(self, event=None):
         """Když okno získá focus, nastaví se jako 'vždy nahoře'."""
+        if getattr(self, "_cleaning_up", False):
+            return
         # Keep focus events passive. Re-applying -topmost from FocusIn can trigger
         # rapid FocusOut/FocusIn churn between Tk and the embedded VLC HWND on Windows.
         logging.info("[Focus] Video player získal focus, je v popředí.")
 
     def on_focus_out(self, event=None):
         """Když okno ztratí focus, nepřebíjej appkové dialogy."""
+        if getattr(self, "_cleaning_up", False):
+            return
         if getattr(self, "_opening_raise_guard", False):
             return
         logging.info("[Focus] Video player ztratil focus, topmost stav ponechán.")
 
     def on_panel_resize(self, event=None):
+        if getattr(self, "_cleaning_up", False) or self._is_vlc_stop_in_flight():
+            return
         embed_target = getattr(self, "video_label", self.video_window)
         if self.playing:
             self._safe_set_hwnd(embed_target)
-        else:
+        elif hasattr(self, "show_placeholder"):
             # Pokud video neběží, překresli čistě černou
             self.show_placeholder()
 
@@ -1940,6 +2286,8 @@ class VideoPlayer:
 
     def _ensure_preview_muted(self) -> None:
         """Keep muted embeds silent (call after play(); VLC may reset volume)."""
+        if getattr(self, "_cleaning_up", False) or self._is_vlc_stop_in_flight():
+            return
         if not self.embed or not getattr(self, "mute_embed", True):
             return
         if not getattr(self, "player", None):
@@ -1956,6 +2304,8 @@ class VideoPlayer:
 
     def _ensure_embed_audio(self) -> None:
         """Restore volume for embeds that intentionally keep audio (e.g. compare Reference)."""
+        if getattr(self, "_cleaning_up", False) or self._is_vlc_stop_in_flight():
+            return
         if not self.embed or getattr(self, "mute_embed", True):
             return
         if not getattr(self, "player", None):
@@ -1974,31 +2324,56 @@ class VideoPlayer:
         """Re-apply mute shortly after play(); some VLC builds briefly output audio."""
         if not self.embed or not getattr(self, "mute_embed", True):
             return
+        self._cancel_after_id_list("_preview_mute_after_ids")
         self._ensure_preview_muted()
         win = getattr(self, "video_window", None)
         if win is None:
             return
+        ids = []
         for delay in (50, 150, 400):
             try:
-                win.after(delay, self._ensure_preview_muted)
+                ids.append(win.after(delay, self._ensure_preview_muted))
             except Exception:
                 pass
+        self._preview_mute_after_ids = ids
 
     def _schedule_embed_audio_retries(self) -> None:
         """Re-apply volume after play for unmuted embeds."""
         if not self.embed or getattr(self, "mute_embed", True):
             return
+        self._cancel_after_id_list("_embed_audio_after_ids")
         self._ensure_embed_audio()
         win = getattr(self, "video_window", None)
         if win is None:
             return
+        ids = []
         for delay in (50, 150, 400):
             try:
-                win.after(delay, self._ensure_embed_audio)
+                ids.append(win.after(delay, self._ensure_embed_audio))
             except Exception:
                 pass
+        self._embed_audio_after_ids = ids
 
     def apply_preferences(self):
+        # Retire any prior instance/player cleanly so an in-flight stop is never orphaned.
+        old_stop = getattr(self, "_vlc_async_stop", None)
+        old_player = getattr(self, "player", None)
+        old_instance = getattr(self, "instance", None)
+        self._vlc_async_stop = None
+        self.player = None
+        self.instance = None
+        self._loaded_video_path = None
+        if old_stop is not None:
+            old_stop.retire(release_instance=old_instance)
+        elif old_player is not None:
+            try:
+                embed_vlc_window(old_player, 0)
+            except Exception:
+                pass
+            _vlc_release_chain_in_background(old_player, old_instance)
+        elif old_instance is not None:
+            _vlc_release_player_in_background(None, old_instance)
+
         self.load_vlc_preferences()
         self.instance = self.create_vlc_instance()
         if self.instance:
@@ -2693,7 +3068,8 @@ class VideoPlayer:
             # threading.Thread(target=restart_video).start()
                     
     def update_timer(self):
-        if getattr(self, "_cleaning_up", False):
+        if getattr(self, "_cleaning_up", False) or self._is_vlc_stop_in_flight():
+            self._timer_after_id = None
             return
         try:
             if not self.video_window.winfo_exists():
@@ -2830,12 +3206,18 @@ class VideoPlayer:
         if not self.video_path:
             logging.info("[VideoPlayer] display_first_frame: no video_path, skipped.")
             return
-        if not self._ensure_vlc_player():
+        if not self._ensure_player_ready_for_media():
             return
 
         media = self._create_media(self.video_path)
         self._apply_preview_media_options(media)
-        self.player.set_media(media)
+        try:
+            self.player.set_media(media)
+        finally:
+            try:
+                media.release()
+            except Exception:
+                pass
         self._mark_media_loaded()
         self._safe_set_hwnd(self.video_label)
 
@@ -2845,7 +3227,15 @@ class VideoPlayer:
         self.player.play()
         self._schedule_preview_mute_retries()
         self._schedule_embed_audio_retries()
-        self.video_window.after(120, lambda: self.player.pause() if self.player else None)
+
+        def _pause_first_frame():
+            self._display_first_frame_pause_after_id = None
+            if getattr(self, "_cleaning_up", False) or self._is_vlc_stop_in_flight():
+                return
+            if self.player:
+                self.player.pause()
+
+        self._display_first_frame_pause_after_id = self.video_window.after(120, _pause_first_frame)
         self._schedule_decode_placeholder_checks()
 
         logging.info("First frame displayed (paused).")  # Debug
@@ -3511,7 +3901,12 @@ class VideoPlayer:
         self._loaded_video_path = self._normalized_media_path(self.video_path)
 
     def _safe_set_hwnd(self, widget):
-        if not self.player or not widget or not widget.winfo_exists():
+        if (
+            not self.player
+            or self._is_vlc_stop_in_flight()
+            or not widget
+            or not widget.winfo_exists()
+        ):
             return
         try:
             embed_vlc_window(self.player, widget.winfo_id())
@@ -3519,7 +3914,7 @@ class VideoPlayer:
             logging.info("[VLC] embed window failed: %s", exc)
 
     def _safe_clear_hwnd(self):
-        if not self.player:
+        if not self.player or self._is_vlc_stop_in_flight():
             return
         try:
             embed_vlc_window(self.player, 0)
@@ -3898,8 +4293,10 @@ class VideoPlayer:
             self.resizing = True
             self.resizing = False
 
-    def toggle_play(self):
+    def toggle_play(self, event=None):
         logging.info(f"[DEBUG] toggle_play: playing={self.playing}, hovered={getattr(self, '_hovered', False)}")
+        if self._is_vlc_stop_in_flight():
+            return
         if not hasattr(self, 'player') or self.player is None:
             logging.info("[DEBUG] No player instance!")
             return
@@ -4001,6 +4398,8 @@ class VideoPlayer:
 
     def _on_video_window_configure_sync(self, event=None) -> None:
         """Keep Tk fullscreen flag, internal state, and toolbar visibility in sync (multi-monitor safe)."""
+        if getattr(self, "_cleaning_up", False):
+            return
         if event is not None and getattr(event, "widget", None) is not self.video_window:
             return
         try:
@@ -4549,11 +4948,19 @@ class VideoPlayer:
                 if restart_media:
                     was_playing = self.playing
                     self.pause_video() if was_playing else setattr(self, "last_position", self.player.get_time())
+                    if not self._ensure_player_ready_for_media():
+                        return
 
                     media = self._create_media(self.video_path)
                     media.add_option(f"sub-file={converted_path}")
 
-                    self.player.set_media(media)
+                    try:
+                        self.player.set_media(media)
+                    finally:
+                        try:
+                            media.release()
+                        except Exception:
+                            pass
                     self._mark_media_loaded()
                     self._safe_set_hwnd(self.video_label)
                     self.play_video()
@@ -4606,7 +5013,7 @@ class VideoPlayer:
 
     # only for timelinebar_plugin!
     def seek_to_time(self, timestamp):
-        if self.player:
+        if self.player and not self._is_vlc_stop_in_flight():
             self._clear_bookmark_nav_anchor()
             self.player.set_time(int(timestamp * 1000))  # ms
             self.last_position = int(timestamp * 1000)
@@ -4637,9 +5044,9 @@ class VideoPlayer:
 
         self._reconcile_window_mode_before_play()
 
-        # 1. Lazy VLC init (same path as display_first_frame).
+        # 1. Lazy VLC init (same path as display_first_frame), retiring any wedged player.
         ensure_start = time.perf_counter()
-        if not self._ensure_vlc_player():
+        if not self._ensure_player_ready_for_media():
             return
         _log_vlc_timing("play_video ensure_vlc_player", ensure_start)
 
@@ -4705,7 +5112,13 @@ class VideoPlayer:
             return
 
         set_media_start = time.perf_counter()
-        self.player.set_media(media)
+        try:
+            self.player.set_media(media)
+        finally:
+            try:
+                media.release()
+            except Exception:
+                pass
         _log_vlc_timing("player.set_media", set_media_start)
         self._mark_media_loaded()
         hwnd_start = time.perf_counter()
@@ -4779,13 +5192,8 @@ class VideoPlayer:
         logging.info("[DEBUG][stop_video] called. Current playing: %s", self.playing)
         if hasattr(self, "player") and self.player is not None:
             try:
-                logging.info(f"[DEBUG][stop_video] Will call self.player.stop()! State: {self.player.get_state()}")
-                ok = _vlc_stop_with_timeout(self.player, timeout_s=1.5)
-                self.playing = False
-                logging.info(
-                    "[DEBUG][stop_video] self.player.stop() DONE (ok=%s), playing set to False.",
-                    ok,
-                )
+                self.stop_video_async(detach_hwnd=True)
+                logging.info("[DEBUG][stop_video] async stop scheduled, playing set to False.")
             except Exception as e:
                 logging.info("[DEBUG][stop_video] Exception: %s", e)
         else:
@@ -4797,6 +5205,8 @@ class VideoPlayer:
 
     def pause_video(self):
         logging.info(f"[DEBUG] Click: pause video.  self.playing :{self.playing} ")
+        if self._is_vlc_stop_in_flight() or not self.player:
+            return
         logging.info(f"[DEBUG] self.player: {self.player}")
         logging.info(f"[DEBUG] self.player.get_state(): {self.player.get_state() if self.player else 'no player'}")
         if self.playing:
@@ -4925,7 +5335,20 @@ class VideoPlayer:
                 pass
 
             new_media = self._create_media(path)
-            self.player.set_media(new_media)
+            if not self._ensure_player_ready_for_media():
+                try:
+                    new_media.release()
+                except Exception:
+                    pass
+                logging.info("[safe_switch] failed to acquire ready VLC player.")
+                return
+            try:
+                self.player.set_media(new_media)
+            finally:
+                try:
+                    new_media.release()
+                except Exception:
+                    pass
             self._mark_media_loaded()
             if hasattr(self, "video_label") and self.video_label.winfo_exists():
                 self._safe_set_hwnd(self.video_label)
@@ -5068,7 +5491,7 @@ class VideoPlayer:
 
     def _note_playback_started_if_active(self) -> None:
         """Mark that the current media actually started (needed for short-clip end detection)."""
-        if getattr(self, "_cleaning_up", False) or not self.player:
+        if getattr(self, "_cleaning_up", False) or self._is_vlc_stop_in_flight() or not self.player:
             return
         try:
             st = self.player.get_state()
@@ -5090,7 +5513,7 @@ class VideoPlayer:
         Stale ``Ended`` from the previous file is ignored until this media has
         been observed in Playing/Buffering (or made measurable progress).
         """
-        if not self.player:
+        if not self.player or self._is_vlc_stop_in_flight():
             return False
         try:
             st = self.player.get_state()
@@ -5303,95 +5726,65 @@ class VideoPlayer:
     def _shutdown_vlc_player(self, player, *, detach_hwnd: bool = True, wait_stop: bool = True) -> None:
         """
         Detach Win32 HWND, stop, and release Media. Safe order for Windows (avoids AV on close).
-        Does not call player.release() — caller does that after the Tk window is gone.
+        Does not call player.release() — caller does that after the Tk window is gone, except
+        when stop times out and the wedged MediaPlayer must be retired to prevent deadlocks.
 
         ``wait_stop=False`` skips the blocking sleep loop (playlist auto-advance / already-Ended).
         """
         logging.info("[Cleanup][VLC] shutdown start detach_hwnd=%s wait_stop=%s player=%r", detach_hwnd, wait_stop, player)
-        if detach_hwnd:
-            try:
-                logging.info("[Cleanup][VLC] before detach embed window")
-                embed_vlc_window(player, 0)
-                logging.info("[Cleanup][VLC] after detach embed window")
-            except Exception as e:
-                logging.info("[Cleanup][VLC] detach embed window failed: %s", e)
-        try:
-            logging.info("[Cleanup][VLC] before player.get_state()")
-            st = player.get_state()
-            logging.info("[Cleanup][VLC] after player.get_state(): %s", st)
-        except Exception as e:
-            logging.info("[Cleanup][VLC] player.get_state() failed: %s", e)
-            st = None
+        timeout_s = 1.5 if wait_stop else 0.8
 
-        already_ended = st in (vlc.State.Ended, vlc.State.Stopped, vlc.State.Error, vlc.State.NothingSpecial)
+        if player is getattr(self, "player", None):
+            stop_state = self._begin_async_stop(detach_hwnd=detach_hwnd)
+            if stop_state is None:
+                self._vlc_stop_timed_out = False
+                logging.info("[Cleanup][VLC] shutdown done")
+                return
 
-        if st == vlc.State.Paused:
-            try:
-                logging.info("[Cleanup][VLC] before player.set_pause(0)")
-                player.set_pause(0)
-                logging.info("[Cleanup][VLC] after player.set_pause(0)")
-            except Exception as e:
-                logging.info("[Cleanup][VLC] player.set_pause(0) failed: %s", e)
-
-        # stop() on an already-Ended player often hangs on Windows — skip it.
-        # Never call stop() on the Tk UI thread, and never pump Tk while waiting:
-        # timeline after() → get_time() deadlocks with libvlc_media_player_stop.
-        # (Window close uses cleanup()'s async release chain instead of this helper.)
-        stop_ok = True
-        self._vlc_stop_timed_out = False
-        if not already_ended:
-            try:
-                # wait_stop only controls the post-stop is_playing poll; stop itself
-                # always has a hard timeout so the UI cannot hang forever.
-                timeout_s = 1.5 if wait_stop else 0.8
-                logging.info(
-                    "[Cleanup][VLC] before player.stop() (background, timeout=%.1fs)",
+            remaining = max(0.05, timeout_s - (time.monotonic() - stop_state.started_mono))
+            stop_ok = stop_state.done.wait(timeout=remaining)
+            if stop_ok:
+                if self._vlc_async_stop is stop_state:
+                    self._vlc_async_stop = None
+                self._vlc_stop_timed_out = False
+                logging.info("[Cleanup][VLC] after player.stop() ok=True wait_stop=%s", wait_stop)
+                if wait_stop and self.player is not None:
+                    try:
+                        t0 = time.time()
+                        while (time.time() - t0) < 0.5:
+                            if not self.player.is_playing():
+                                break
+                            time.sleep(0.02)
+                    except Exception as e:
+                        logging.info("[Cleanup][VLC] post-stop is_playing() check failed: %s", e)
+            else:
+                logging.error(
+                    "[Cleanup][VLC] player.stop() timed out after %.1fs — retiring wedged MediaPlayer so UI never deadlocks",
                     timeout_s,
                 )
-                stop_ok = _vlc_stop_with_timeout(player, timeout_s=timeout_s)
-                self._vlc_stop_timed_out = not stop_ok
-                logging.info("[Cleanup][VLC] after player.stop() ok=%s wait_stop=%s", stop_ok, wait_stop)
-            except Exception as e:
-                logging.info("[Cleanup][VLC] player.stop() failed: %s", e)
-                stop_ok = False
+                self._retire_wedged_player(recreate=False)
+                # Set after _retire_wedged_player so diagnostics/callers see the timeout.
                 self._vlc_stop_timed_out = True
-            if wait_stop and stop_ok:
-                try:
-                    t0 = time.time()
-                    while (time.time() - t0) < 1.2:
-                        try:
-                            if not player.is_playing():
-                                logging.info(
-                                    "[Cleanup][VLC] playback stopped after %.2fs",
-                                    time.time() - t0,
-                                )
-                                break
-                        except Exception as e:
-                            logging.info("[Cleanup][VLC] player.is_playing() failed: %s", e)
-                            break
-                        time.sleep(0.02)
-                except Exception as e:
-                    logging.info("[Cleanup][VLC] stop wait failed: %s", e)
-        else:
-            logging.info("[Cleanup][VLC] skip stop/wait (state=%s)", st)
+            logging.info("[Cleanup][VLC] shutdown done")
+            return
 
-        # If stop is still running / timed out, further sync libvlc calls often hang.
-        if stop_ok:
+        # Defensive path when caller passes an explicit player instance other than self.player.
+        if detach_hwnd:
             try:
-                logging.info("[Cleanup][VLC] before player.get_media()")
-                m = player.get_media()
-                logging.info("[Cleanup][VLC] after player.get_media(): %r", m)
-                if m is not None:
-                    logging.info("[Cleanup][VLC] before player.set_media(None)")
-                    player.set_media(None)
-                    logging.info("[Cleanup][VLC] after player.set_media(None)")
-                    logging.info("[Cleanup][VLC] before media.release()")
-                    m.release()
-                    logging.info("[Cleanup][VLC] after media.release()")
+                embed_vlc_window(player, 0)
             except Exception as e:
-                logging.info("[Cleanup][VLC] media detach/release failed: %s", e)
+                logging.info("[Cleanup][VLC] detach embed window failed: %s", e)
+        state = _VlcAsyncStop(player)
+        state.start()
+        if state.done.wait(timeout=timeout_s):
+            self._vlc_stop_timed_out = False
         else:
-            logging.warning("[Cleanup][VLC] skipping sync media detach/release (async stop in flight)")
+            logging.error(
+                "[Cleanup][VLC] external player.stop() timed out after %.1fs — retiring",
+                timeout_s,
+            )
+            state.retire()
+            self._vlc_stop_timed_out = True
         self._loaded_video_path = None
         logging.info("[Cleanup][VLC] shutdown done")
 
@@ -5403,6 +5796,74 @@ class VideoPlayer:
         if not getattr(self, "player", None):
             return
         self._release_current_media(detach_hwnd=True)
+
+    def _defer_destroy_video_window(
+        self,
+        video_window,
+        teardown_done: threading.Event | None,
+    ) -> None:
+        """
+        Destroy ``video_window`` only after background libVLC ``stop()``/``release()`` finishes.
+
+        Why: On Windows, ``player.set_hwnd(0)`` does not detach an active D3D11/DXVA2 video
+        output until ``libvlc_media_player_stop()`` completes. Destroying the parent Tk HWND
+        immediately while background VLC teardown is still running causes a native access
+        violation (0xC0000005) inside ``libvlc_media_player_stop``.
+        """
+        if video_window is None:
+            return
+
+        def _destroy_now(elapsed_s: float | None = None) -> None:
+            try:
+                if video_window.winfo_exists():
+                    video_window.destroy()
+                    if elapsed_s is None:
+                        logging.info("[Cleanup] Okno přehrávače zničeno.")
+                    else:
+                        logging.info(
+                            "[Cleanup] Okno přehrávače zničeno (deferred %.3fs).",
+                            elapsed_s,
+                        )
+            except Exception as e:
+                logging.info("[Cleanup] Okno destroy: %s", e)
+
+        if teardown_done is None or teardown_done.is_set():
+            _destroy_now()
+            return
+
+        scheduler = (
+            self.controller
+            if (self.controller is not None and hasattr(self.controller, "after"))
+            else video_window
+        )
+        started = time.monotonic()
+        max_wait_s = 15.0
+
+        def _poll() -> None:
+            elapsed = time.monotonic() - started
+            if teardown_done.is_set():
+                _destroy_now(elapsed_s=elapsed)
+                return
+            if elapsed >= max_wait_s:
+                logging.warning(
+                    "[Cleanup] VLC teardown still running after %.1fs — leaving hidden player window undestroyed to avoid HWND AV crash.",
+                    elapsed,
+                )
+                return
+            delay_ms = 50 if elapsed < 3.0 else 250
+            try:
+                scheduler.after(delay_ms, _poll)
+            except tk.TclError:
+                pass
+            except Exception as e:
+                logging.debug("[Cleanup] deferred destroy poll failed: %s", e)
+
+        try:
+            scheduler.after(50, _poll)
+        except tk.TclError:
+            pass
+        except Exception as e:
+            logging.debug("[Cleanup] deferred destroy schedule failed: %s", e)
 
     def cleanup(self):
         """
@@ -5437,11 +5898,42 @@ class VideoPlayer:
                 except Exception as e:
                     logging.info("[Cleanup] Listener stop (%s): %s", attr, e)
 
+        video_window = getattr(self, "video_window", None)
+        # Hide the window immediately so close feels instant, but keep its Win32 HWND
+        # alive until background libVLC stop/release finishes (avoids 0xC0000005 in D3D11).
+        if video_window is not None:
+            try:
+                if video_window.winfo_exists():
+                    if not getattr(self, "embed", False) and hasattr(video_window, "withdraw"):
+                        try:
+                            video_window.attributes("-topmost", False)
+                        except Exception:
+                            pass
+                        try:
+                            video_window.protocol("WM_DELETE_WINDOW", lambda: None)
+                        except Exception:
+                            pass
+                        video_window.withdraw()
+                    elif hasattr(video_window, "pack_forget"):
+                        video_window.pack_forget()
+            except Exception as e:
+                logging.info("[Cleanup] Okno hide: %s", e)
+
         player = getattr(self, "player", None)
         instance = getattr(self, "instance", None)
+        in_flight = getattr(self, "_vlc_async_stop", None)
+        self._vlc_async_stop = None
+        teardown_done: threading.Event | None = None
         # Close must never block on libvlc stop/release (D3D11 + timeline get_time deadlock).
-        # Detach HWND on UI thread, then tear down VLC entirely in the background.
-        if player is not None:
+        # If an async stop is already running, retire it rather than calling set_hwnd(0) or
+        # starting a second release chain on the same player.
+        if in_flight is not None and not in_flight.done.is_set():
+            logging.info("[Cleanup] Retiring in-flight async VLC stop for player + instance.")
+            self._loaded_video_path = None
+            teardown_done = in_flight.retire(release_instance=instance)
+            self.player = None
+            self.instance = None
+        elif player is not None:
             try:
                 logging.info("[Cleanup] Před VLC async teardown (detach HWND, then background stop/release).")
                 try:
@@ -5450,7 +5942,7 @@ class VideoPlayer:
                 except Exception as e:
                     logging.info("[Cleanup][VLC] detach embed window failed: %s", e)
                 self._loaded_video_path = None
-                _vlc_release_chain_in_background(player, instance)
+                teardown_done = _vlc_release_chain_in_background(player, instance)
                 logging.info("[Cleanup] VLC teardown scheduled on background thread.")
             except Exception as e:
                 logging.debug("[Cleanup] vlc async teardown: %s", e)
@@ -5465,15 +5957,8 @@ class VideoPlayer:
             threading.Thread(target=_orphan_instance, name="vlc-orphan-instance", daemon=True).start()
             self.instance = None
 
-        video_window = getattr(self, "video_window", None)
-        if video_window is not None:
-            try:
-                if video_window.winfo_exists():
-                    video_window.destroy()
-                    logging.info("[Cleanup] Okno přehrávače zničeno.")
-            except Exception as e:
-                logging.info("[Cleanup] Okno destroy: %s", e)
-            self.video_window = None
+        self.video_window = None
+        self._defer_destroy_video_window(video_window, teardown_done)
 
         self._vlc_stop_timed_out = False
         self._drain_pynput_queue()
@@ -5848,7 +6333,11 @@ class VideoPlayer:
         """
         Returns the current playback time in seconds.
         """
-        if getattr(self, "_cleaning_up", False) or getattr(self, "_cleanup_done", False):
+        if (
+            getattr(self, "_cleaning_up", False)
+            or getattr(self, "_cleanup_done", False)
+            or self._is_vlc_stop_in_flight()
+        ):
             return 0.0
         if hasattr(self, "player") and self.player is not None:
             try:
@@ -5886,7 +6375,8 @@ class VideoPlayer:
 
 
     def update_time_slider(self):
-        if getattr(self, "_cleaning_up", False):
+        if getattr(self, "_cleaning_up", False) or self._is_vlc_stop_in_flight():
+            self._slider_poll_after_id = None
             return
           # POISTKA: Ak okno už neexistuje, okamžite skonči
         if not hasattr(self, 'video_window') or not self.video_window.winfo_exists():

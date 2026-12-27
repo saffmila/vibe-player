@@ -97,8 +97,20 @@ def setup_logging(debug: bool = False) -> str:
     """
     warnings.filterwarnings("ignore")
 
+    # DEBUG on the root logger makes every library debug record hit the file handler
+    # (measurable startup/tree-expansion cost); default to INFO unless asked.
+    level_name = os.environ.get("VIBE_LOG_LEVEL", "").strip().upper()
+    level = {
+        "DEBUG": logging.DEBUG,
+        "INFO": logging.INFO,
+        "WARNING": logging.WARNING,
+        "ERROR": logging.ERROR,
+    }.get(level_name)
+    if level is None:
+        level = logging.DEBUG if debug else logging.INFO
+
     logger = logging.getLogger()
-    logger.setLevel(logging.DEBUG)
+    logger.setLevel(level)
     logger.handlers.clear()
 
     formatter = logging.Formatter(

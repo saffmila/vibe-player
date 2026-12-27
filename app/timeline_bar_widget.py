@@ -3015,6 +3015,10 @@ class TimelineBarWidget(ctk.CTkFrame):
 
     # --- NEW THREAD-SAFE THUMBNAIL LOADING ---
     def load_thumbnails(self, video_path=None, num_thumbs=None):
+        # No video at all: skip spawning a WorkerThread that would have nothing to decode.
+        # Argument-less reloads (zoom change, L3013) still work off self.video_path.
+        if not video_path and not getattr(self, "video_path", None):
+            return
         video_changed = False
         if video_path is not None and video_path != self.video_path:
             self.save_segments_for_path(self.video_path)
@@ -3266,7 +3270,16 @@ class TimelineBarWidget(ctk.CTkFrame):
         active_player = getattr(self.controller, "current_video_window", None) or getattr(
             self.controller, "active_player", None
         )
-        if active_player and getattr(active_player, "player", None):
+        if (
+            active_player
+            and getattr(active_player, "player", None)
+            and not getattr(active_player, "_cleaning_up", False)
+            and not getattr(active_player, "_cleanup_done", False)
+            and not (
+                hasattr(active_player, "_is_vlc_stop_in_flight")
+                and active_player._is_vlc_stop_in_flight()
+            )
+        ):
             try:
                 return max(0.0, float(active_player.player.get_time()) / 1000.0)
             except Exception:
@@ -4909,10 +4922,14 @@ class TimelineBarWidget(ctk.CTkFrame):
         active_player = getattr(self.controller, "active_player", None)
 
         # Never call into libvlc while the player is tearing down — get_time() can
-        # deadlock with media_player_stop on another thread (UI hang on close).
+        # deadlock with media_player_stop on another thread (UI hang on close/switch).
         if active_player and (
             getattr(active_player, "_cleaning_up", False)
             or getattr(active_player, "_cleanup_done", False)
+            or (
+                hasattr(active_player, "_is_vlc_stop_in_flight")
+                and active_player._is_vlc_stop_in_flight()
+            )
         ):
             self.after(300, self._periodic_update)
             return
