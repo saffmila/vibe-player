@@ -2744,6 +2744,25 @@ def _run_pyglet_worker():
                 if v in _pyglet_active:
                     _pyglet_active.remove(v)
                 if v.window is not None:
+                    # Pyglet GC is globally disabled for thread safety; release GL
+                    # sprite and texture explicitly on pyglet-worker before closing.
+                    try:
+                        v.window.switch_to()
+                    except Exception:
+                        pass
+                    sprite = getattr(v, "_sprite", None)
+                    if sprite is not None:
+                        tex = getattr(sprite, "image", None)
+                        try:
+                            sprite.delete()
+                        except Exception:
+                            pass
+                        if tex is not None and hasattr(tex, "delete"):
+                            try:
+                                tex.delete()
+                            except Exception:
+                                pass
+                        v._sprite = None
                     try:
                         v.window.close()
                     except Exception:
@@ -3140,6 +3159,7 @@ class ImageViewerGPU:
         raw      = pil_img.tobytes()
         img_data = pyglet.image.ImageData(W, H, 'RGBA', raw, pitch=-W * 4)
         texture  = img_data.get_texture()
+        old_tex = self._sprite.image if self._sprite is not None else None
         if self._sprite is None:
             self._sprite = pyglet.sprite.Sprite(
                 texture, x=0, y=0,
@@ -3148,6 +3168,13 @@ class ImageViewerGPU:
             )
         else:
             self._sprite.image = texture
+        # Pyglet GC is disabled, so replaced textures must be deleted explicitly on
+        # pyglet-worker (with the GL context active) to prevent VRAM leaks.
+        if old_tex is not None and old_tex is not texture and hasattr(old_tex, "delete"):
+            try:
+                old_tex.delete()
+            except Exception:
+                pass
         self._img_w = W
         self._img_h = H
 
@@ -3716,10 +3743,20 @@ class ImageViewerGPU:
         save_path = os.path.normpath(save_path)
         self.image_path = save_path
         self.image_name = os.path.basename(save_path)
+        new_caption = self.image_name
+
+        # Dispatch window caption update to pyglet-worker so Win32/OpenGL window
+        # calls never run directly from the Tk thread.
+        def _update_caption():
+            if getattr(self, "window", None) is not None and getattr(self, "_running", False):
+                try:
+                    self.window.set_caption(new_caption)
+                except Exception:
+                    pass
+
         try:
-            # GPU HUD / window title if present.
             if getattr(self, "window", None) is not None:
-                self.window.set_caption(self.image_name)
+                self._schedule_pyglet(_update_caption)
         except Exception:
             pass
         self._notify_browser_after_save(save_path)

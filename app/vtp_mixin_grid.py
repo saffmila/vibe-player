@@ -1775,8 +1775,9 @@ class VtpGridMixin:
             self.save_preferences()
         # Drop in-memory wide strips so they rebuild with the new slot count
         try:
-            if getattr(self, "memory_cache", None) is not None:
-                self.memory_cache.clear()
+            tc = getattr(self, "thumbnail_cache", None)
+            if tc is not None:
+                tc.clear()
         except Exception:
             pass
         try:
@@ -1822,8 +1823,9 @@ class VtpGridMixin:
     def _refresh_wide_folder_strips(self):
         """Drop cached filmstrips and redraw current folder (preserve scroll)."""
         try:
-            if getattr(self, "memory_cache", None) is not None:
-                self.memory_cache.clear()
+            tc = getattr(self, "thumbnail_cache", None)
+            if tc is not None:
+                tc.clear()
         except Exception:
             pass
         try:
@@ -2295,7 +2297,11 @@ class VtpGridMixin:
                 memory_cache = self.memory_cache
                 # Check cache
                 if not overwrite and memory_cache:
-                    cached_thumbnail = thumbnail_cache.get(file_path, memory_cache=memory_cache)
+                    cached_thumbnail = thumbnail_cache.get(
+                        file_path,
+                        memory_cache=memory_cache,
+                        expected_size=self.thumbnail_size,
+                    )
                     if cached_thumbnail:
                         thumbnail = cached_thumbnail
                 
@@ -2325,7 +2331,12 @@ class VtpGridMixin:
                         )
                     
                     if thumbnail is not None and memory_cache:
-                        thumbnail_cache.set(file_path, thumbnail, memory_cache=memory_cache)
+                        thumbnail_cache.set(
+                            file_path,
+                            thumbnail,
+                            memory_cache=memory_cache,
+                            size=self.thumbnail_size,
+                        )
 
                 if thumbnail is None:
                     if file_name.lower().endswith(VIDEO_FORMATS):
@@ -2336,7 +2347,9 @@ class VtpGridMixin:
                     else:
                         try:
                             default_image_path = "image_icon.png"
-                            default_image = Image.open(default_image_path)
+                            with Image.open(default_image_path) as im:
+                                im.load()
+                                default_image = im.copy()
                             thumbnail = ctk.CTkImage(
                                 light_image=default_image, dark_image=default_image
                             )
@@ -7976,14 +7989,21 @@ class VtpGridMixin:
                             thumb = self._create_corrupted_thumbnail_image()
                         else:
                             try:
-                                img = Image.open("image_icon.png")
+                                with Image.open("image_icon.png") as im:
+                                    im.load()
+                                    img = im.copy()
                                 thumb = ctk.CTkImage(light_image=img, dark_image=img)
                             except Exception:
                                 thumb = self._create_corrupted_thumbnail_image(
                                     "This file could not be read"
                                 )
                     if thumb is not None and self.memory_cache:
-                        thumbnail_cache.set(file_path, thumb, memory_cache=self.memory_cache)
+                        thumbnail_cache.set(
+                            file_path,
+                            thumb,
+                            memory_cache=self.memory_cache,
+                            size=self.thumbnail_size,
+                        )
                 except Exception as e:
                     logging.info("Virtual grid refresh failed for %s: %s", file_path, e)
                     return

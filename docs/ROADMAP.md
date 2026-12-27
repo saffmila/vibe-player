@@ -39,7 +39,6 @@ All statuses below were verified directly against repository `.py` files, `VibeP
   - `app/timeline_bar_widget.py`: `update_info_toolbarOld`, `redraw_timelineOld`, `draw_markers`, `get_snap_times`, `on_thumb_click_event`, `on_thumb_click`, `on_timeline_drag`, `toggle_snap_type`, `_delayed_seek`, `get_closest_marker`, `set_video_window`, `Settings (TODO)` menu item (L2044, no command), unused `import cv2`.
   - `app/file_operations.py`: `create_video_thumbnailOld`, commented `capture_frame`, `probe_video_display_rotation`, `get_file_info`.
   - `app/database.py`: `update_cache_statusOld`, `get_all_entries`.
-  - `app/info_panel.py:18`: unused module-level `db = Database()` executed at import time.
   - `app/gui_elements.py`: `build_edit_menuOld`, `list_audio_devices`, `update_vlc_settings`, `add_hover_effect`, `show_menu_popup`.
   - `app/vtp_mixin_preferences.py`: `apply_treeview_theme`, `ensure_info_panel_container`, `set_thumbnail_format`.
   - `app/image_edit_guard.py`: `confirm_discard_image_edit`.
@@ -52,17 +51,14 @@ All statuses below were verified directly against repository `.py` files, `VibeP
 ### Confirmed bugs and fragile runtime paths
 
 - **Database (`app/database.py`):**
-  - **Silent keyword loss:** `add_entry()` (L167-180) inserts `new_row` without `"id"` and caches that `id`-less dict in `_entry_cache`. Subsequent `update_keywords()` (L320-335) calls `self.table.update(record, ["id"])`, generating `WHERE id IS NULL` (0 rows updated in SQLite) while mutating the in-memory dict.
-  - `remove_duplicates_from_db` (L431) lacks `@staticmethod`, uses CWD-relative `"catalog.db"`, normalizes without `abspath`/`NFC`, and does not clear live caches.
-  - `update_rating()` (L251) uses `update` instead of `upsert` (drops ratings for unindexed files).
-  - `update_folder_path()` (L283-305) does not escape `%`/`_` in `LIKE` prefix and does not update `_cached_paths_set`.
+  - *(Resolved in Wave 1)* Silent keyword loss (`WHERE id IS NULL` after `add_entry()`), unindexed prefix `LIKE` / `is_cached=1` full-table scans, `update_folder_path()` `_cached_paths_set` sync, and `O(N)` UI-thread folder-delete commits (`remove_entries_under_folder()`).
+  - `remove_duplicates_from_db` lacks `@staticmethod`, uses CWD-relative `"catalog.db"`, normalizes without `abspath`/`NFC`, and does not clear live caches.
+  - `update_rating()` uses `update` instead of `upsert` (drops ratings for unindexed files).
   - `_entry_cache` and `_cached_paths_set` have no locks despite concurrent access from ~32+ workers.
   - `vtp_mixin_dnd._sync_db_after_copy_move` bypasses `Database` methods and skips `_cached_paths_set`.
 - **Core UI & Preferences (`app/vtp_mixin_grid.py`, `app/video_thumbnail_player.py`, `app/gui_elements.py`):**
-  - `_format_thumb_duration` (`app/vtp_mixin_grid.py:5893`) is missing `@staticmethod`; calling `self._format_thumb_duration(duration)` raises `TypeError`, swallowed in VGrid `except Exception: parts = []`, dropping metadata lines from video captions when duration display is enabled.
-  - `set_wide_folder_preview_count` / `_refresh_wide_folder_strips` (`app/vtp_mixin_grid.py:1779, 1826`) call `self.memory_cache.clear()` on a `bool`.
+  - *(Resolved in Wave 1 & 2)* `_format_thumb_duration` `@staticmethod`, `self.memory_cache.clear()` -> `self.thumbnail_cache.clear()`, `run_plugin_by_name()` `"plugins."` lookup, unused import-time `info_panel.db`, VLC handle release before rename/trash (`release_handles_for_path`), no silent Recycle-Bin fallback to permanent delete, preview `vlc.Media` release, and duplicate `ensure_preview_player()` VLC instance.
   - `debug_selected_thumbnail` (0 args) and `on_thumbnail_enter_key` (`(self, event)`) are called with an extra path argument (`TypeError`).
-  - `run_plugin_by_name("timelinebar_plugin")` (`app/video_thumbnail_player.py:3868-3880, 4068`) looks up `"timelinebar_plugin"` instead of `"plugins.timelinebar_plugin"`, always returning `None`.
   - `_update_status` thread (`app/video_thumbnail_player.py:2396-2441`) reassigns `self.selected_thumbnails` without a lock.
   - `save_preferences()` (`app/gui_elements.py:3117-3142, 3750-3763, 3847-3874`) ignores local `audio_device_var` and `thumbnail_size_var` parameters (changes silently lost); `build_view_menu` (L1370-1378) uses invalid radiobutton variables; `thumbnail_size_dropdown` lists `"460x320"` vs `"480x360"` elsewhere.
   - `vtp_mixin_grid.py:5192`: the `if self.plugin_manager.plugins or upscale_plugins:` guard wraps only `menu.add_separator()`, leaving AI menu items shown even with 0 plugins (graceful error on click).
@@ -82,11 +78,11 @@ All statuses below were verified directly against repository `.py` files, `VibeP
   - `PlaylistManager` (`app/playlist.py`) has no JSON persistence despite its docstring and `import json`; `add_files_dialog` restricts extensions to 4 formats instead of `VIDEO_FORMATS`.
   - `VideoCompareDialog._tick()` (L1173-1177) still seeks Target to Reference time even when `Sync` is unchecked.
   - Off-main-thread `after(0, ...)` calls without `winfo_exists()` / teardown guards in `video_operations.py:4769`, `multi_timeline_viewer.py:341`, and `video_compare_dialog.py:900`.
-- **Image viewer, file ops & batch (`app/image_operations.py`, `app/file_operations.py`, `app/image_crop_hud.py`, `app/image_resize_dialog.py`, `app/batch_processing_dialog.py`):**
-  - `ImageViewerGPU` lacks animation playback, crop HUD, and `win32clipboard` DIB fallback; reads/mutates `self.original_image` and calls `self.window.set_caption()` across threads without locking/dispatch.
+- **Image viewer, file ops & batch (`app/image_operations.py`, `app/file_operations.py`, `app/utils.py`, `app/image_crop_hud.py`, `app/image_resize_dialog.py`, `app/batch_processing_dialog.py`):**
+  - *(Resolved in Wave 2)* `ImageViewerGPU` OpenGL texture VRAM leak (`old_tex.delete()` + sprite teardown on `pyglet-worker`) and cross-thread `set_caption()` dispatch; cached video JPEG & icon PIL handle leaks; `ThumbnailCache` `RLock`, bounded `OrderedDict` LRU (`maxsize=2500`), size awareness, and `verify_stat=False` UI fast path.
+  - `ImageViewerGPU` lacks animation playback, crop HUD, and `win32clipboard` DIB fallback; still reads/mutates `self.original_image` across threads without locking.
   - Save As in both image viewers calls `self.original_image.save(save_path)` directly (crashes RGBA -> JPEG, truncates animated GIF/WebP).
   - Inconsistent EXIF orientation: `get_pil_image_size(apply_exif=True)`, `create_image_thumbnail`, and `InfoPanelFrame.show_image_preview` transpose; `load_pil_image` / `load_pil_frames` do not (viewers, compare, resize, canvas, batch show/edit raw orientation).
-  - `create_video_thumbnail` disk-cache hit (`app/file_operations.py:817`) opens cached JPEG without `with`/`.load()` (handle leak); `thumbnail_cache` memory cache ignores `thumbnail_size`.
   - `save_recent_directories()` (`app/file_operations.py:591`) overwrites the entire `settings_file` JSON with only `recent_directories`.
   - `CropModeController._save_frames`, `resize_image_file`, and `canvas_size_image_file` write non-atomically with quality/lossless downgrades (no WebP `prefer_lossless` check).
   - Context-menu Delete in image viewer bypasses `_confirm_leave_edit_for_navigation()`; `draw_zoom_overlay` uses `bbox` instead of `_tile_meta` during viewport-tile zoom.
@@ -94,8 +90,7 @@ All statuses below were verified directly against repository `.py` files, `VibeP
   - `comfyui_prompt_extractor.py:276-291` returns early on `minimax`/`wan`/`kling` nodes before checking later nodes for checkpoint/negative prompt.
 - **AI tagging & processing backends:**
   - `app/tag_engine/cache_CLIP_F_SUPER_AGGRESSIVE.pkl` (local generated cache) serializes CUDA `HalfStorage` on `cuda:0` (fails on CPU-only machines without `map_location`); `load_candidate_tags()` does not skip `#` header lines, embedding headers like `# People` as literal candidate tags.
-  - `generate_tags_ilektra.py`: `_cached_clip_model`/`_cached_clip_processor` are not keyed by `engine` (switching `CLIP`<->`VIT` without restart crashes); `load_image()` returning `None` crashes `precompute_splits()`; `get_device()` selects last CUDA GPU (`cuda:{count-1}`); `settings.number_of_passes` is ignored (`max_passes=3` hardcoded).
-  - `app/plugins/clip_yolo_plugin.py:10`: appends `../../tag_engine` (repo root, missing) instead of `../tag_engine`.
+  - `generate_tags_ilektra.py`: `_cached_clip_model`/`_cached_clip_processor` are not keyed by `engine` (switching `CLIP`<->`VIT` without restart crashes); `load_image()` returning `None` crashes `precompute_splits()`; `get_device()` selects last CUDA GPU (`cuda:{count-1}`); `settings.number_of_passes` is ignored (`max_passes=3` hardcoded). *(Resolved in Wave 1: stale `../../tag_engine` path and eager `torch` import in `clip_yolo_plugin.py` / `generate_tags_ilektra.py`.)*
   - `app/app_settings.py`: `TaggingSettings.save_to_json()` writes flat keys while `AppSettings.load()` expects keys nested under `"tagging": {}`.
   - `app/vtp_mixin_tagging.py`: `get_plugin_name_for_engine()` maps all engines to `"clip_yolo_plugin"`; `auto_tag_with_plugin_from_file` / standalone `auto_tag_video_with_plugin` have incomplete `stop_requested` / stop-callback wiring.
   - `app/seedvr2_worker_host.py:163-190, 257-281`: `_read_event(timeout_s=0.75)` spawns a new `readline()` daemon thread every 0.75 s on timeout, leaking threads and racing on stdout; `seedvr2_preview_hook.py:213` prints non-JSON noise to stdout.
@@ -105,11 +100,11 @@ All statuses below were verified directly against repository `.py` files, `VibeP
   - `app/rife_pipeline.py` / `app/rife_setup.py`: `_run()` and `_run_rife_pass()` open `stdout=PIPE, stderr=PIPE` without draining them (deadlock risk on verbose output); `zf.extract()` lacks path-traversal sanitization; `rife_config._repo_root()` does not use `app_paths.install_root()`.
   - `app/topaz_pipeline.py`: HKCU registry patch can leak `winreg` handles on error and leaves user Autopilot scale modified after a hard crash; cancel is only checked per stdout line.
 - **Packaging, hygiene & profiling:**
-  - `VibePlayer.spec`: missing `topaz_pipeline` in `hiddenimports` (guaranteed `ModuleNotFoundError` in frozen builds). `spandrel` is absent from `hiddenimports`, `scripts/verify_release_bundle.py`, and `scripts/split_release.py` (stays in base ZIP instead of GPU pack, contradicting `spandrel_config.py:32`). `birefnet_*`, `topaz_*`, `spandrel_*` rely solely on transitive AST reachability.
+  - *(Resolved in Wave 2)* `VibePlayer.spec` now lists `topaz_*`, `spandrel_*`, and `birefnet_*` helpers in `hiddenimports`; `scripts/split_release.py` routes `spandrel/` and `spandrel_extra_arches/` to the GPU pack; `PluginManager.get_upscale_plugin()` checks class-level `id` before instantiating. `spandrel` itself still needs `verify_release_bundle.py` coverage once rebuilt.
   - `check_build.py`: not called by `build_release.bat`, never exits non-zero, and flags 151 legitimate files in `dist/VibePlayer` (`144` `open_clip/model_configs/*.json` + `7` `tag_engine/*.txt`).
   - `build_release.bat:24`: step counter prints `[1/4]` then `[2/5]`–`[5/5]`.
   - `profiling/run_profile_grid.bat` & `profiling/run_profile_switching.bat`: nested `cProfile` hijack where `run_profiling.py`'s inner `cProfile.Profile().enable()` silently overwrites `_profile_wrapper.py`'s outer profiler, leaving `profiling/profile_grid.prof` and `profiling/profile_switching.prof` with startup-only data.
-  - `app/plugin_manager.py`: `load_plugins()` executes top-level imports for all plugins on an unlocked daemon thread; `get_upscale_plugin()` instantiates earlier upscale classes linearly until `instance.id == name`, defeating lazy loading.
+  - `app/plugin_manager.py`: `load_plugins()` executes top-level imports for all plugins on an unlocked daemon thread.
 
 ### Partial migrations, duplicate helpers & unreferenced DB fields
 
@@ -135,9 +130,9 @@ All statuses below were verified directly against repository `.py` files, `VibeP
 
 ## Open technical areas
 
-- **Concurrency & modal-dialog locking:** Six worker call sites still block on `threading.Event.wait()` while scheduling a modal `open_conflict_dialog` via `self.after(0, ...)` (`vtp_mixin_legacy_drag.py:32-47`, `vtp_mixin_dnd.py:1324-1356`, `vtp_mixin_grid.py:3416-3442`, `vtp_mixin_upscale.py:661-687`, `vtp_mixin_upscale.py:1078-1102`, `vtp_mixin_birefnet.py:568-595`). Shared mutable state (`selected_thumbnails`, `_entry_cache`, `_cached_paths_set`, `_vg_pending_gen`, `thumbnail_cache`, `PluginManager.plugins`/`upscale_plugins`) lacks synchronization.
+- **Concurrency & modal-dialog locking:** Six worker call sites still block on `threading.Event.wait()` while scheduling a modal `open_conflict_dialog` via `self.after(0, ...)` (`vtp_mixin_legacy_drag.py:32-47`, `vtp_mixin_dnd.py:1324-1356`, `vtp_mixin_grid.py:3416-3442`, `vtp_mixin_upscale.py:661-687`, `vtp_mixin_upscale.py:1078-1102`, `vtp_mixin_birefnet.py:568-595`). Shared mutable state (`selected_thumbnails`, `_entry_cache`, `_cached_paths_set`, `_vg_pending_gen`, `PluginManager.plugins`/`upscale_plugins`) lacks synchronization (`ThumbnailCache` is now `RLock`-guarded).
 - **Shutdown completeness:** `_teardown_and_destroy()` does not explicitly clean up active `VideoPlayer` / `info_panel.preview_player` VLC handles, image viewers, `executor` / `io_executor`, `Database`, or loaded BiRefNet weights.
 - **Config/DB path consistency:** State files split between CWD-relative (`settings.json`, `recent_directories.json`, `folder_favorites.json`, `folder_scroll_state.json`, `virtual_folders.json`, `tree_state.json`, `Database.remove_duplicates_from_db`), `__file__`-relative (`Database.__init__`, `app/settings_autotag.json`, `app/catalog_stats_cache.json`), and `app_paths.install_root()` (`thumbnail_cache`, `models/`, `seedvr2_runner/`, `tools/`). `rife_config._repo_root()` also bypasses `install_root()`.
 - **Verification & release gating:** No automated unit/integration test suite exists. `build_release.bat` verifies bundle contents (`verify_release_bundle.py`) but has no passing automated privacy/hygiene check (`check_build.py` needs exclusion tuning and non-zero exit code). Current local `dist/VibePlayer` may lag behind recent `spandrel_*`/`topaz_*` commits until rebuilt.
-- **Plugin lifecycle & lazy loading:** `PluginManager` has no ready event, no `on_unload`/`shutdown` hook (worker teardown is hardcoded in `video_thumbnail_player.py`), eager top-level `exec_module` imports, and linear instantiation in `get_upscale_plugin()`.
+- **Plugin lifecycle & lazy loading:** `PluginManager` has no ready event, no `on_unload`/`shutdown` hook (worker teardown is hardcoded in `video_thumbnail_player.py`), and still runs top-level `exec_module` imports during background scan (`get_upscale_plugin()` now checks class-level `id` lazily).
 - **Monolithic UI modules:** `app/vtp_mixin_grid.py` (9,684 LOC), `app/video_thumbnail_player.py` (6,834 LOC), `app/video_operations.py` (5,971 LOC), `app/timeline_bar_widget.py` (5,339 LOC), `app/gui_elements.py` (5,146 LOC), and `app/image_operations.py` (3,958 LOC) concentrate UI layout, threading, I/O, and dead legacy paths in single files, making localized refactoring and review error-prone.

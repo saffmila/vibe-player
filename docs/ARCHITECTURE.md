@@ -29,7 +29,7 @@ All 113 tracked `.py` files, tracked data/asset directories, build/release scrip
 | `app/hotkeys.py` | `DEFAULT_HOTKEYS`, help-only `DOCUMENTED_EXTRA_HOTKEYS`, `HOTKEY_HELP_SECTIONS`, `HOTKEY_LABELS`, and menu accelerator formatters. |
 | `app/clipboard_file_list.py` | Windows `CF_HDROP` + `Preferred DropEffect` (`DROPEFFECT_COPY`/`DROPEFFECT_MOVE`) clipboard I/O via `pywin32`, with auto-clearing in-process fallback. |
 | `app/vtp_constants.py` | Shared extension tuples `VIDEO_FORMATS` (15 exts), `IMAGE_FORMATS` (16 exts), and `_PREVIEW_SKIP_SUBDIRS` / `preview_skip_subdir()`. |
-| `app/utils.py` | `Tooltip`, singleton `ThumbnailCache` (with `(mtime_ns, size)` fingerprints), `get_video_size()` (`ffprobe` + OpenCV fallback), `create_menu()`, `extract_video_info()` (`pymediainfo`), and `parse_srt_file()`. |
+| `app/utils.py` | `Tooltip`, singleton `ThumbnailCache` (`RLock`-guarded, `OrderedDict` LRU-bounded `maxsize=2500`, size-aware, `(mtime_ns, size)` fingerprints with `verify_stat=False` UI fast path and `discard_path()`), `get_video_size()` (`ffprobe` + OpenCV fallback), `create_menu()`, `extract_video_info()` (`pymediainfo`), and `parse_srt_file()`. |
 
 ### Core browser window, mixins, grid & UI shell
 
@@ -47,7 +47,7 @@ All 113 tracked `.py` files, tracked data/asset directories, build/release scrip
 | `app/vtp_mixin_birefnet.py` | `VtpBirefnetMixin`: shared app-process PyTorch CUDA + `einops`/`kornia` preflight and cancelable pip installer (`ensure_app_torch_cuda`, `ensure_birefnet_ready`), plus batch BiRefNet execution and relaunch helper. |
 | `app/gui_elements.py` | `TogglePanelFrame`, `ConflictDialog`, `FileOpProgressDialog`, `CTkFlatContextMenu`, top menus, toolbar, Preferences window (`save_preferences`), Search window, Hotkeys help, About dialog, rating color/HUD helpers, and AutoTag settings window. Contains dead `build_edit_menuOld`, `list_audio_devices`, `update_vlc_settings`, `add_hover_effect`, `show_menu_popup`. |
 | `app/statusbar.py` | `StatusBar(ctk.CTkFrame)`: action/status text, inline action button, Stop button (`stop_scan_flag`), determinate progress bar, collapsible Thumbnail Time slider (`1..95%`), and non-recursive directory/selection counting. |
-| `app/info_panel.py` | `InfoPanelFrame` (tabs: `Preview`, `General`+Database, `Tags`, `EXIF`, `Video`, `Catalog` donut/disk usage) and dedicated `PreviewIO` thread. Line 18 instantiates an unused module-level `db = Database()`. |
+| `app/info_panel.py` | `InfoPanelFrame` (tabs: `Preview`, `General`+Database, `Tags`, `EXIF`, `Video`, `Catalog` donut/disk usage) and dedicated `PreviewIO` thread. |
 | `app/folder_favorites.py` | Pinned folder bookmarks persisted in CWD `folder_favorites.json`, `FolderFavoritesManager` organize window, and Favorites menu builders. |
 | `app/folder_scroll_state.py` | LRU-ordered (`MAX_SCROLL_ENTRIES = 300`) per-folder Tk `yview` fraction persistence in CWD `folder_scroll_state.json`. |
 | `app/virtual_folders.py` | CRUD helpers for named file-path collections persisted in CWD `virtual_folders.json`. |
@@ -93,19 +93,19 @@ All 113 tracked `.py` files, tracked data/asset directories, build/release scrip
 
 | File / Path | Responsibility |
 | --- | --- |
-| `app/database.py` | `Database` wrapping `dataset` (SQLAlchemy `NullPool`, 60 s timeout, WAL mode) for the single `files` table, `_entry_cache` (cap 8,000), `_cached_paths_set`, CRUD, stats, and structured/glob/size/dimension search. Dead `update_cache_statusOld` and `get_all_entries`. |
+| `app/database.py` | `Database` wrapping `dataset` (SQLAlchemy `NullPool`, 60 s timeout, WAL mode) for the single `files` table (all 10 columns declared up front, partial covering index `idx_files_is_cached_true`, binary range bounds for folder prefixes, `remove_entries_under_folder()`), `_entry_cache` (cap 8,000), `_cached_paths_set`, CRUD, stats, and structured/glob/size/dimension search. Dead `update_cache_statusOld` and `get_all_entries`. |
 | `app/plugin_manager.py` | `PluginManager` dynamic loader scanning `app/plugins/*.py` and `app/plugins/upscalers/*.py` via `importlib.util.spec_from_file_location`, separating `TaggingPlugin` and `UpscaleBackend` with marker-based lazy instantiation. |
 | `app/plugins/__init__.py` | Docstring-only package marker for `plugins`. |
 | `app/plugins/plugin_base.py` | `TaggingPlugin` base class (`run(file_path, metadata=None)`). |
 | `app/plugins/processing_base.py` | `UpscaleBackend` base contract (`id`, `name`, `lazy_load`, `supports`, `runtime_status`, `weights_status`, `default_options`, `suggested_output_path`, `process`). |
 | `app/plugins/timelinebar_plugin.py` | `TimelineBarPlugin(TaggingPlugin)`: UI plugin opening/focusing `TimelineBarWidget` (eagerly instantiated). |
-| `app/plugins/clip_yolo_plugin.py` | `ClipYoloPlugin(TaggingPlugin)`: lazy wrapper around `generate_tags_ilektra.run_tagging_pipeline()`. Line 10 appends stale `../../tag_engine`. |
+| `app/plugins/clip_yolo_plugin.py` | `ClipYoloPlugin(TaggingPlugin)`: lazy wrapper importing `generate_tags_ilektra.run_tagging_pipeline()` inside `run()`. |
 | `app/plugins/birefnet_plugin.py` | `BirefnetRemoveBgPlugin(UpscaleBackend)` (`id="birefnet"`): delegates still-image background removal to `birefnet_pipeline`. |
 | `app/plugins/upscalers/__init__.py` | Docstring-only package marker for `plugins.upscalers`. |
 | `app/plugins/upscalers/rife_plugin.py` | `RifeInterpolatePlugin(UpscaleBackend)` (`id="rife"`): delegates video interpolation to `rife_pipeline`. |
 | `app/plugins/upscalers/seedvr2_plugin.py` | `SeedVR2UpscalePlugin(UpscaleBackend)` (`id="seedvr2"`): prescaling, attention probing, one-shot/persistent runner execution, error classification, and FFmpeg audio remux. Contains unused `_is_gpu_pack_missing_error` and `prepare_prescaled_media`. |
 | `app/plugins/upscalers/spandrel_plugin.py` | `SpandrelUpscalePlugin(UpscaleBackend)` (`id="spandrel"`): dispatches single-image jobs to `SpandrelWorkerHost`. |
-| `app/plugins/upscalers/topaz_plugin.py` | `TopazPhotoAiPlugin(UpscaleBackend)` (`id="topaz"`): dispatches single-image jobs to `topaz_pipeline`. **Only** importer of `topaz_pipeline` (missing from `VibePlayer.spec` `hiddenimports`). |
+| `app/plugins/upscalers/topaz_plugin.py` | `TopazPhotoAiPlugin(UpscaleBackend)` (`id="topaz"`): dispatches single-image jobs to `topaz_pipeline` (listed in `VibePlayer.spec` `hiddenimports` alongside sibling `topaz_*`, `spandrel_*`, and `birefnet_*` dynamic plugin helpers). |
 
 ### AI autotagging, upscalers, interpolation & background removal
 
@@ -156,7 +156,7 @@ All 113 tracked `.py` files, tracked data/asset directories, build/release scrip
 | `check_build.py` | Standalone `dist/VibePlayer` scanner reporting forbidden extensions (`.json`, `.db`, `.db-wal`, `.db-shm`, `.log`, `.prof`, `.txt`) and folders (`thumbnail_cache`, `bookmarks`); exits `0` even on findings and currently flags legitimate `tag_engine/*.txt` & `open_clip` JSONs. |
 | `scripts/fetch_rife_ncnn.py` | CLI downloader for `rife-ncnn-vulkan` Windows ZIP (`aria2c` -> `curl` -> `urllib`, optional `gh-proxy.org` mirror), delegating extraction to `app/rife_setup.install_from_extracted`. |
 | `scripts/pack_rife_optional.py` | Packs `tools/rife/` into `dist/releases/VibePlayer-rife-pack.zip` under `VibePlayer/tools/rife/`. |
-| `scripts/split_release.py` | Splits `dist/VibePlayer` into `VibePlayer-base.zip`, `VibePlayer-autotag-gpu-pack.zip` (or `.partNN.zip`, 1500 MB uncompressed cap), and optional `VibePlayer-rife-pack.zip`; strips `_polars_runtime_32/` and `_polars_runtime.pyd`. |
+| `scripts/split_release.py` | Splits `dist/VibePlayer` into `VibePlayer-base.zip`, `VibePlayer-autotag-gpu-pack.zip` (or `.partNN.zip`, 1500 MB uncompressed cap; routes `spandrel/` and `spandrel_extra_arches/` to the GPU pack), and optional `VibePlayer-rife-pack.zip`; strips `_polars_runtime_32/` and `_polars_runtime.pyd`. |
 | `scripts/verify_release_bundle.py` | Post-build check validating `VibePlayer.exe`, 10 AI modules (`PYZ-00.toc` or disk), `kornia_rs/*.pyd`, on-disk `kornia/` & `einops/` `.py` files, and (unless `--base-only`) `torch/`, `transformers/`, `ultralytics/`, `torch/lib/torch_cuda.dll`. |
 | `install.bat` | Source installer checking `py -3.11`, creating `venv`, checking `C:\Program Files\VideoLAN\VLC\libvlc.dll`, installing `requirements.txt` + `pyinstaller`, downloading FFmpeg into `tools\ffmpeg`. |
 | `run install.bat` | PowerShell wrapper running `.\install.bat \| Tee-Object -FilePath 'install_log.txt'`. |
@@ -194,17 +194,17 @@ All 113 tracked `.py` files, tracked data/asset directories, build/release scrip
 | Column | SQLite type | Constraints | Origin |
 | --- | --- | --- | --- |
 | `id` | `INTEGER` | `NOT NULL`, `PRIMARY KEY` | Auto-created by `dataset` (`_primary_id='id'`) |
-| `file_path` | `VARCHAR` | nullable | Explicit `create_column('file_path', dataset.types.String)` |
-| `is_cached` | `BOOLEAN` | nullable | Explicit `create_column('is_cached', dataset.types.Boolean)` |
-| `duration` | `FLOAT` | nullable | Explicit `create_column('duration', dataset.types.Float)` |
-| `filename` | `TEXT` | nullable | Auto-created lazily by `dataset` (`ensure_schema=True`) |
-| `width` | `BIGINT` | nullable | Auto-created lazily by `dataset` |
-| `height` | `BIGINT` | nullable | Auto-created lazily by `dataset` |
-| `keywords` | `TEXT` | nullable | Auto-created lazily by `dataset` |
-| `rating` | `BIGINT` | nullable | Auto-created lazily by `dataset` |
-| `thumbnail_timestamp` | `TEXT` | nullable | Auto-created lazily by `dataset` |
+| `file_path` | `VARCHAR` | nullable | Explicit `create_column` in `Database.__init__` |
+| `is_cached` | `BOOLEAN` | nullable | Explicit `create_column` in `Database.__init__` |
+| `duration` | `FLOAT` | nullable | Explicit `create_column` in `Database.__init__` |
+| `filename` | `TEXT` | nullable | Explicit `create_column` in `Database.__init__` |
+| `width` | `BIGINT` | nullable | Explicit `create_column` in `Database.__init__` |
+| `height` | `BIGINT` | nullable | Explicit `create_column` in `Database.__init__` |
+| `keywords` | `TEXT` | nullable | Explicit `create_column` in `Database.__init__` |
+| `rating` | `BIGINT` | nullable | Explicit `create_column` in `Database.__init__` |
+| `thumbnail_timestamp` | `TEXT` | nullable | Explicit `create_column` in `Database.__init__` |
 
-- **Indexes:** Non-unique `idx_file_path` via `CREATE INDEX IF NOT EXISTS idx_file_path ON files (file_path)`. No `UNIQUE` constraint on `file_path` (duplicate rows are possible).
+- **Indexes & prefix queries:** Non-unique `idx_file_path` (`CREATE INDEX IF NOT EXISTS idx_file_path ON files (file_path)`) and partial covering index `idx_files_is_cached_true` (`CREATE INDEX IF NOT EXISTS idx_files_is_cached_true ON files (file_path) WHERE is_cached = 1`). No `UNIQUE` constraint on `file_path` (duplicate rows are possible). Folder-prefix queries and `remove_entries_under_folder()` use normalized binary range bounds (`file_path >= :p_lo AND file_path < :p_hi`) so SQLite uses `idx_file_path`.
 - **Phantom column:** `media_title` is listed in `Database._text_search_columns()` (`app/database.py:838`) but is never created or written (safely ignored because `get_valid_columns()` filters against `PRAGMA table_info(files)`).
 - **Alembic & migrations:** Zero direct Alembic usage (no `alembic.ini`, no `migrations/`, zero `import alembic`). `alembic==1.13.1` in `requirements.txt` is a required transitive dependency of `dataset==2.0.0`, which calls `self.db.op.add_column(...)` inside `Table._sync_table` when adding missing columns.
 - **In-memory caches (unlocked):** `_entry_cache: dict[str, dict | None]` (full clear on reaching `_ENTRY_CACHE_MAXSIZE = 8_000`) and `_cached_paths_set: set[str]` (all `file_path` rows where `is_cached=True`, loaded at startup).
@@ -306,7 +306,7 @@ All 113 tracked `.py` files, tracked data/asset directories, build/release scrip
 
 - **Thread pools:** `self.executor` (`ThumbnailWorker`, `min(32, cpu+4)` — VGrid capped at 6 in-flight), `self.io_executor` (`DirLoader`, 2), `UiSpawn` (`tk_font_gc_fix`, 2), `_image_worker_pool` (fallback 2), `VideoCompareDialog._paint_pool` (2), and ephemeral `batch-convert` pool (1 for AI, `min(4, cpu, n)` for Pillow).
 - **Persistent daemon threads:** `_update_status` (1 s loop), `PanelInfoIO` (`maxsize=8`), `PreviewIO` (`maxsize=8`), `folder-preview-worker`, `pyglet-worker` (lazy), `UIHangWatchdog`, and optional `watchdog.observers.Observer` (default off, 15 s debounce).
-- **Queues & locks:** Queues: `status_queue`, `_panel_info_io_queue`, `_preview_io_queue`, `_preview_ready_queue`, `thumb_queue`, `gui_render_queue` (unused), `_folder_preview_queue`, `gui_update_queue`, `_pynput_queue`, `_pyglet_cmd_queue`. Locks exist only for local/subsystem guards (`_VLC_INSTANCE_INIT_LOCK`, `_image_worker_pool_lock`, `_decode_cache_lock`, `_cache_lock`, `_pyglet_worker_lock`, `_model_lock`, `_convert_batch_lock`, `_fault_file_lock`, `_hb_lock`, and local `conflict_lock`/`state_lock` in `start_batch_image_process`). Shared `selected_thumbnails`, `thumbnail_cache`, `_entry_cache`, `_cached_paths_set`, and `_vg_pending_gen` have no locks.
+- **Queues & locks:** Queues: `status_queue`, `_panel_info_io_queue`, `_preview_io_queue`, `_preview_ready_queue`, `thumb_queue`, `gui_render_queue` (unused), `_folder_preview_queue`, `gui_update_queue`, `_pynput_queue`, `_pyglet_cmd_queue`. Locks exist for local/subsystem guards (`_VLC_INSTANCE_INIT_LOCK`, `_image_worker_pool_lock`, `_decode_cache_lock`, `_cache_lock`, `ThumbnailCache._lock`, `_pyglet_worker_lock`, `_model_lock`, `_convert_batch_lock`, `_fault_file_lock`, `_hb_lock`, and local `conflict_lock`/`state_lock` in `start_batch_image_process`). Shared `selected_thumbnails`, `_entry_cache`, `_cached_paths_set`, and `_vg_pending_gen` have no locks.
 - **Recurring `after()` loops:** `check_status_queue` (`100 ms`), `_catalog_idle_tick` (`4000 ms`), `UIHangWatchdog` heartbeat (`500 ms`), `tk_font_gc_fix._pump` (`500 ms`), `VideoPlayer.update_time_slider` (`50`/`300 ms`), `_pynput_queue_pump` (`20 ms`), `TimelineBarWidget._periodic_update` (`100`/`300 ms`), `TimelineBarWidget._process_thumb_queue` (`30 ms`), `BookmarkManager._poll_playback_time` (`500 ms`), `FileOpProgressDialog._poll_preview` (`500 ms`), `DebugOverlay.update_text` (`1000 ms`).
 - **Local AI autotagging:** `VtpTaggingMixin` -> `_ensure_autotag_runtime()` -> `PluginManager.get_plugin("clip_yolo_plugin")` -> `ClipYoloPlugin.run()` -> `generate_tags_ilektra.run_tagging_pipeline()`. Always loads `YOLO(yolo_model_path)` (plus any `.pt` under `app/models/extra/`). For `engine="CLIP"`, loads Hugging Face `CLIPModel`/`CLIPProcessor` (`openai/clip-vit-base-patch32`, FP16 on CUDA) and tokenizes cache tags with `open_clip.tokenize()`. For `engine="VIT"`, loads local `ViT-H-14` weights + `open_clip` `laion2b_s32b_b79k` transforms. Runs 3-pass tiling (`1x1`, `2x2`, `3x3` = 14 tiles), weighted voting, global fallback, `infer_human()`, `guess_class_from_description()`, and `smart_gender_cleanup()`. Video autotagging unions 3 frames from `TimelineManager.get_timeline_thumbnails(video_path, 3)`. Writes via `Database.update_keywords()`.
 - **Offline AI processing backends:**

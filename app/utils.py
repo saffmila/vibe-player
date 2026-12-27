@@ -7,11 +7,13 @@ Provides ``ThumbnailCache``, video metadata helpers (``get_video_size``,
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import logging
 import os
 import re
 import subprocess
+import threading
 import tkinter as tk
 from tkinter import Menu
 from typing import Any, Callable
@@ -204,37 +206,127 @@ def file_fingerprint(path: str) -> tuple[int, int] | None:
         return None
 
 
+def _extract_thumb_size(thumbnail: Any) -> tuple[int, int] | None:
+    """Return (width, height) from a CTkImage or PIL Image if available."""
+    if thumbnail is None:
+        return None
+    candidate = getattr(getattr(thumbnail, "_light_image", None), "size", None)
+    if candidate is None:
+        candidate = getattr(thumbnail, "size", None)
+    if isinstance(candidate, (tuple, list)) and len(candidate) == 2:
+        try:
+            return (int(candidate[0]), int(candidate[1]))
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
 class ThumbnailCache:
-    """Singleton in-memory cache for video/image thumbnails with hit/miss statistics."""
+    """Thread-safe bounded LRU in-memory cache for video/image thumbnails."""
 
     _instance: ThumbnailCache | None = None
 
     def __new__(cls, *args: Any, **kwargs: Any) -> ThumbnailCache:
         if not cls._instance:
-            cls._instance = super(ThumbnailCache, cls).__new__(cls, *args, **kwargs)
-            cls._instance.cache = {}
+            cls._instance = super(ThumbnailCache, cls).__new__(cls)
+            cls._instance._lock = threading.RLock()
+            cls._instance.cache = OrderedDict()
             cls._instance.fingerprints: dict[str, tuple[int, int]] = {}
+            cls._instance.sizes: dict[str, tuple[int, int]] = {}
+            cls._instance.maxsize = 2500
+            cls._instance.cache_dir: str | None = None
             cls._instance.stats = {"hits": 0, "misses": 0}
             cls._instance.cache_read_times: list[float] = []
         return cls._instance
 
-    def get(self, path: str, memory_cache: bool = True) -> Any:
-        """Return cached thumbnail if present and still matching source fingerprint."""
-        if memory_cache:
+    def __init__(
+        self,
+        maxsize: int | None = None,
+        cache_dir: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        with self._lock:
+            if cache_dir is not None:
+                self.cache_dir = cache_dir
+            if maxsize is not None:
+                self.maxsize = max(1, int(maxsize))
+                while len(self.cache) > self.maxsize:
+                    evicted_key, _ = self.cache.popitem(last=False)
+                    self.fingerprints.pop(evicted_key, None)
+                    self.sizes.pop(evicted_key, None)
+
+    def get(
+        self,
+        path: str,
+        memory_cache: bool = True,
+        verify_stat: bool = True,
+        expected_size: tuple[int, int] | None = None,
+    ) -> Any:
+        """Return cached thumbnail if present, matching size, and optionally matching stat.
+
+        UI-thread scroll/render hot paths pass ``verify_stat=False`` to avoid
+        synchronous ``os.stat()`` stalls; worker generation leaves ``verify_stat=True``.
+        """
+        if not memory_cache:
+            return None
+
+        exp_size: tuple[int, int] | None = None
+        if expected_size is not None and len(expected_size) == 2:
+            try:
+                exp_size = (int(expected_size[0]), int(expected_size[1]))
+            except (TypeError, ValueError):
+                exp_size = None
+
+        with self._lock:
+            if path not in self.cache:
+                self.stats["misses"] += 1
+                return None
+
+            entry = self.cache[path]
+            if exp_size is not None:
+                stored_size = self.sizes.get(path) or _extract_thumb_size(entry)
+                if stored_size is not None and stored_size != exp_size:
+                    self.cache.pop(path, None)
+                    self.fingerprints.pop(path, None)
+                    self.sizes.pop(path, None)
+                    self.stats["misses"] += 1
+                    return None
+
+            stored_fp = self.fingerprints.get(path)
+            if not verify_stat or stored_fp is None:
+                self.cache.move_to_end(path)
+                self.stats["hits"] += 1
+                return entry
+
+        # Perform filesystem stat outside the lock so UI lookups never stall on I/O.
+        base_path = str(path).split("\x00", 1)[0]
+        current_fp = file_fingerprint(base_path)
+
+        with self._lock:
+            if current_fp is None or current_fp != stored_fp:
+                if self.fingerprints.get(path) == stored_fp:
+                    self.cache.pop(path, None)
+                    self.fingerprints.pop(path, None)
+                    self.sizes.pop(path, None)
+                self.stats["misses"] += 1
+                return None
+
             if path in self.cache:
-                stored_fp = self.fingerprints.get(path)
-                if stored_fp is not None:
-                    base_path = str(path).split("\x00", 1)[0]
-                    current_fp = file_fingerprint(base_path)
-                    if current_fp is None or current_fp != stored_fp:
+                entry = self.cache[path]
+                if exp_size is not None:
+                    stored_size = self.sizes.get(path) or _extract_thumb_size(entry)
+                    if stored_size is not None and stored_size != exp_size:
                         self.cache.pop(path, None)
                         self.fingerprints.pop(path, None)
+                        self.sizes.pop(path, None)
                         self.stats["misses"] += 1
                         return None
+                self.cache.move_to_end(path)
                 self.stats["hits"] += 1
-                return self.cache[path]
+                return entry
+
             self.stats["misses"] += 1
-        return None
+            return None
 
     def set(
         self,
@@ -242,24 +334,74 @@ class ThumbnailCache:
         thumbnail: Any,
         memory_cache: bool = True,
         fingerprint: tuple[int, int] | None = None,
+        size: tuple[int, int] | None = None,
     ) -> None:
-        """Store a thumbnail; attach source fingerprint when available for stale detection."""
-        if memory_cache:
+        """Store a thumbnail with LRU eviction and optional size/fingerprint metadata."""
+        if not memory_cache:
+            return
+
+        if fingerprint is None:
+            base_path = str(path).split("\x00", 1)[0]
+            fingerprint = file_fingerprint(base_path)
+
+        norm_size: tuple[int, int] | None = None
+        if size is not None and len(size) == 2:
+            try:
+                norm_size = (int(size[0]), int(size[1]))
+            except (TypeError, ValueError):
+                norm_size = None
+        if norm_size is None:
+            norm_size = _extract_thumb_size(thumbnail)
+
+        with self._lock:
             self.cache[path] = thumbnail
-            if fingerprint is None:
-                base_path = str(path).split("\x00", 1)[0]
-                fingerprint = file_fingerprint(base_path)
+            self.cache.move_to_end(path)
             if fingerprint is not None:
                 self.fingerprints[path] = fingerprint
             else:
                 self.fingerprints.pop(path, None)
+            if norm_size is not None:
+                self.sizes[path] = norm_size
+            else:
+                self.sizes.pop(path, None)
+
+            while len(self.cache) > self.maxsize:
+                evicted_key, _ = self.cache.popitem(last=False)
+                self.fingerprints.pop(evicted_key, None)
+                self.sizes.pop(evicted_key, None)
 
     def clear(self) -> None:
         """Clear the memory cache and reset statistics."""
-        self.cache.clear()
-        self.fingerprints.clear()
-        self.reset_stats()
+        with self._lock:
+            self.cache.clear()
+            self.fingerprints.clear()
+            self.sizes.clear()
+            self.reset_stats()
         logging.info("ThumbnailCache memory cache cleared.")
+
+    def discard_path(self, path: str) -> None:
+        """Thread-safely remove exact and suffixed cache entries for a single path."""
+        if not path:
+            return
+        try:
+            target_norm = os.path.normcase(os.path.normpath(path))
+        except Exception:
+            target_norm = str(path)
+        with self._lock:
+            for direct in (path, target_norm):
+                self.cache.pop(direct, None)
+                self.fingerprints.pop(direct, None)
+                self.sizes.pop(direct, None)
+            for key in list(self.cache.keys()):
+                base = str(key).split("\x00", 1)[0]
+                try:
+                    base_norm = os.path.normcase(os.path.normpath(base))
+                except Exception:
+                    base_norm = base
+                if base_norm == target_norm:
+                    self.cache.pop(key, None)
+                    self.fingerprints.pop(key, None)
+                    self.sizes.pop(key, None)
 
     def discard_under_directory(
         self, folder_path: str, normalize_path: Callable[[str], str]
@@ -273,17 +415,19 @@ class ThumbnailCache:
             norm_root = os.path.normcase(os.path.normpath(folder_path))
         prefix = norm_root + os.sep
         removed = 0
-        for key in list(self.cache.keys()):
-            sk = str(key)
-            base_path = sk.split("\x00", 1)[0]
-            try:
-                nk = normalize_path(base_path)
-            except Exception:
-                nk = os.path.normcase(os.path.normpath(base_path))
-            if nk == norm_root or nk.startswith(prefix):
-                self.cache.pop(key, None)
-                self.fingerprints.pop(key, None)
-                removed += 1
+        with self._lock:
+            for key in list(self.cache.keys()):
+                sk = str(key)
+                base_path = sk.split("\x00", 1)[0]
+                try:
+                    nk = normalize_path(base_path)
+                except Exception:
+                    nk = os.path.normcase(os.path.normpath(base_path))
+                if nk == norm_root or nk.startswith(prefix):
+                    self.cache.pop(key, None)
+                    self.fingerprints.pop(key, None)
+                    self.sizes.pop(key, None)
+                    removed += 1
         if removed:
             logging.info(
                 "ThumbnailCache discarded %d in-memory entries under %s",
@@ -293,25 +437,30 @@ class ThumbnailCache:
 
     def cache_stats(self) -> dict[str, Any]:
         """Return cache statistics for debugging."""
-        memory_usage_kb = sum(
-            thumb.nbytes / 1024
-            for thumb in self.cache.values()
-            if hasattr(thumb, "nbytes")
-        )
-        return {
-            "hits": self.stats["hits"],
-            "misses": self.stats["misses"],
-            "memory_usage_kb": memory_usage_kb,
-            "avg_read_time_ms": (
+        with self._lock:
+            memory_usage_kb = sum(
+                thumb.nbytes / 1024
+                for thumb in self.cache.values()
+                if hasattr(thumb, "nbytes")
+            )
+            hits = self.stats["hits"]
+            misses = self.stats["misses"]
+            avg_read_time_ms = (
                 (sum(self.cache_read_times) / len(self.cache_read_times) * 1000)
                 if self.cache_read_times
                 else 0
-            ),
+            )
+        return {
+            "hits": hits,
+            "misses": misses,
+            "memory_usage_kb": memory_usage_kb,
+            "avg_read_time_ms": avg_read_time_ms,
         }
 
     def reset_stats(self) -> None:
         """Reset hit/miss counters."""
-        self.stats = {"hits": 0, "misses": 0}
+        with self._lock:
+            self.stats = {"hits": 0, "misses": 0}
 
 
 def get_video_size(video_path: str) -> tuple[int | None, int | None]:

@@ -66,6 +66,9 @@ class InfoPanelFrame(ctk.CTkFrame):
         self._preview_anim_photos = []
         self._preview_anim_durations = []
         self._preview_anim_index = 0
+        self._preview_ready_poll_after_id = None
+        self._preview_stop_poll_after_id = None
+        self._preview_force_pause_after_id = None
         
         self.pack_propagate(False)
         self.collapsed = False
@@ -551,12 +554,19 @@ class InfoPanelFrame(ctk.CTkFrame):
         Decode/resize off the UI thread so large PNGs don't freeze. PhotoImage
         objects are built on the main thread; animation only swaps the Label image.
         """
+        # Invalidate any pending video preview callbacks before detaching preview_player.
+        self._cancel_preview_video_timers()
         self._stop_preview_image_animation()
+        self._preview_ticket += 1
+        self._pending_preview_path = None
 
-        # Stop video preview
+        # Stop video preview asynchronously so Tk keeps pumping Win32 D3D11 messages.
         if self.preview_player is not None:
             try:
-                self.preview_player.stop_video()
+                if hasattr(self.preview_player, "stop_video_async"):
+                    self.preview_player.stop_video_async(detach_hwnd=True)
+                else:
+                    self.preview_player.stop_video()
                 self.preview_player.video_window.pack_forget()
             except Exception:
                 pass
@@ -685,6 +695,9 @@ class InfoPanelFrame(ctk.CTkFrame):
         self._preview_anim_photos = []
         self._preview_anim_durations = []
         self._preview_anim_index = 0
+        self._preview_ready_poll_after_id = None
+        self._preview_stop_poll_after_id = None
+        self._preview_force_pause_after_id = None
 
     def _schedule_preview_anim_frame(self):
         photos = getattr(self, "_preview_anim_photos", None) or []
@@ -737,8 +750,31 @@ class InfoPanelFrame(ctk.CTkFrame):
             return True
         return getattr(ctrl, "current_video_window", None) is not None
 
+    def _cancel_preview_video_timers(self) -> None:
+        """Cancel pending video-preview poll / pause callbacks."""
+        for attr in (
+            "_preview_ready_poll_after_id",
+            "_preview_stop_poll_after_id",
+            "_preview_force_pause_after_id",
+        ):
+            job = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if job is None:
+                continue
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pp = getattr(self, "preview_player", None)
+                vw = getattr(pp, "video_window", None) if pp else None
+                if vw is not None:
+                    try:
+                        vw.after_cancel(job)
+                    except Exception:
+                        pass
+
     def cancel_pending_preview(self) -> None:
         """Invalidate queued/async preview work (e.g. before opening the main player)."""
+        self._cancel_preview_video_timers()
         self._stop_preview_image_animation()
         self._pending_preview_path = None
         self._preview_ticket += 1
@@ -750,6 +786,7 @@ class InfoPanelFrame(ctk.CTkFrame):
 
     def _preview_process_ready_queue(self, retries: int = 0) -> None:
         """Tk main thread: consume file-check result from worker, then run VLC."""
+        self._preview_ready_poll_after_id = None
         if self._main_player_open():
             return
         want_t = self._preview_ticket
@@ -767,57 +804,40 @@ class InfoPanelFrame(ctk.CTkFrame):
                 match = (vp, ok)
         if match is None:
             if retries < 50:
-                self.after(25, lambda r=retries + 1: self._preview_process_ready_queue(r))
+                self._preview_ready_poll_after_id = self.after(
+                    25, lambda r=retries + 1: self._preview_process_ready_queue(r)
+                )
             return
         vp, ok = match
         if not ok:
             logging.warning("[Preview] Missing file, skip preview: %s", vp)
             self.show_preview_placeholder("File not found.")
             return
-        self._preview_load_media_and_embed(vp)
+        self._preview_load_media_and_embed(vp, ticket=want_t)
 
-    def _preview_load_media_and_embed(self, vp: str) -> None:
+    def _preview_load_media_and_embed(self, vp: str, *, ticket: int | None = None) -> None:
         """VLC media_new + embed + play — must run on Tk main thread only."""
-        if self._main_player_open():
-            return
-        if getattr(self, "_pending_preview_path", None) != vp:
-            return
-        media = None
-        try:
-            media = self.preview_player._create_media(vp)
-            if hasattr(self.preview_player, "_apply_preview_media_options"):
-                self.preview_player._apply_preview_media_options(media)
-        except Exception as e:
-            logging.info("[Preview] VLC media create failed: %s", e)
-            media = None
+        req_ticket = self._preview_ticket if ticket is None else ticket
 
-        if getattr(self, "_pending_preview_path", None) != vp:
-            if media is not None:
-                try:
-                    media.release()
-                except Exception:
-                    pass
-            logging.debug("[Preview] Cancelled before embed (path=%s).", vp)
+        def _is_stale() -> bool:
+            if self._main_player_open():
+                return True
+            if req_ticket != getattr(self, "_preview_ticket", req_ticket):
+                return True
+            return getattr(self, "_pending_preview_path", None) != vp
+
+        if _is_stale():
             return
 
         def embed_and_play_in_gui():
-            if self._main_player_open():
-                if media is not None:
-                    try:
-                        media.release()
-                    except Exception:
-                        pass
-                return
-            if getattr(self, "_pending_preview_path", None) != vp:
-                if media is not None:
-                    try:
-                        media.release()
-                    except Exception:
-                        pass
+            if _is_stale():
                 logging.info("[GUI] Preview request obsolete (user clicked elsewhere).")
                 return
 
-            frame = self.preview_player.video_window
+            pp = getattr(self, "preview_player", None)
+            if pp is None:
+                return
+            frame = pp.video_window
             if not frame.winfo_exists():
                 logging.info("[GUI] Preview video_window does not exist.")
                 return
@@ -830,27 +850,58 @@ class InfoPanelFrame(ctk.CTkFrame):
                 if not frame.winfo_ismapped():
                     frame.pack(expand=True, fill="both")
 
-                if media is not None:
-                    # Drop the previous preview Media first so Windows closes its file handle
-                    # before a new clip is attached (set_media alone leaves the old one open).
+                # Cancel prior stop-poll / force-pause timers before starting a new transition.
+                for attr in ("_preview_stop_poll_after_id", "_preview_force_pause_after_id"):
+                    job = getattr(self, attr, None)
+                    setattr(self, attr, None)
+                    if job is not None:
+                        try:
+                            self.after_cancel(job)
+                        except Exception:
+                            pass
+
+                def _attach_and_play():
+                    if _is_stale() or not frame.winfo_exists():
+                        return
+                    if not pp._ensure_vlc_player():
+                        self.show_preview_placeholder("Failed to load video.")
+                        return
+
+                    media = None
                     try:
-                        self.preview_player._release_current_media(
-                            detach_hwnd=False, wait_stop=False
-                        )
-                    except Exception as rel_err:
-                        logging.debug("[Preview] previous media release failed: %s", rel_err)
-                    self.preview_player.player.set_media(media)
-                    # set_media() retains its own reference and vlc.Media.__del__ is None,
-                    # so our creation reference must be released explicitly or it leaks.
+                        media = pp._create_media(vp)
+                        if hasattr(pp, "_apply_preview_media_options"):
+                            pp._apply_preview_media_options(media)
+                    except Exception as exc:
+                        logging.info("[Preview] VLC media create failed: %s", exc)
+                        media = None
+
+                    if media is None:
+                        self.show_preview_placeholder("Failed to load video.")
+                        return
+
+                    if _is_stale() or not frame.winfo_exists():
+                        try:
+                            media.release()
+                        except Exception:
+                            pass
+                        return
+
+                    pp.video_path = vp
                     try:
-                        media.release()
-                    except Exception:
-                        pass
+                        pp.player.set_media(media)
+                    finally:
+                        # set_media() retains its own reference and vlc.Media.__del__ is None,
+                        # so our creation reference must be released explicitly or it leaks.
+                        try:
+                            media.release()
+                        except Exception:
+                            pass
+                    pp._mark_media_loaded()
                     # update_idletasks() maps the frame without dispatching arbitrary events
                     # (a full update() re-enters Tk handlers while VLC is being attached).
                     frame.update_idletasks()
-                    embed_vlc_window(self.preview_player.player, frame.winfo_id())
-                    pp = self.preview_player
+                    embed_vlc_window(pp.player, frame.winfo_id())
                     pp._ensure_preview_muted()
                     pp.player.play()
                     pp._schedule_preview_mute_retries()
@@ -858,18 +909,56 @@ class InfoPanelFrame(ctk.CTkFrame):
 
                     if hasattr(self, "preview_auto_play_var") and not self.preview_auto_play_var.get():
                         def force_pause():
-                            if self.preview_player and self.preview_player.player:
-                                self.preview_player._ensure_preview_muted()
-                                self.preview_player.player.pause()
-                                self.preview_player.playing = False
+                            self._preview_force_pause_after_id = None
+                            if _is_stale():
+                                return
+                            cur_pp = getattr(self, "preview_player", None)
+                            if cur_pp and cur_pp.player and not cur_pp._is_vlc_stop_in_flight():
+                                cur_pp._ensure_preview_muted()
+                                cur_pp.player.pause()
+                                cur_pp.playing = False
 
-                        self.preview_player.video_window.after(400, force_pause)
+                        self._preview_force_pause_after_id = self.after(400, force_pause)
 
-                    if hasattr(self.preview_player, "video_label"):
-                        self.preview_player.video_label.bind("<Button-1>", self.preview_player.toggle_play)
-                    self.preview_player.video_window.bind("<Button-1>", self.preview_player.toggle_play)
-                else:
-                    self.show_preview_placeholder("Failed to load video.")
+                    vl = getattr(pp, "video_label", None)
+                    if vl is not None:
+                        try:
+                            if vl.winfo_exists():
+                                vl.bind("<Button-1>", pp.toggle_play)
+                        except Exception:
+                            pass
+                    frame.bind("<Button-1>", pp.toggle_play)
+
+                # Stop previous media without blocking the Tk loop so Win32 D3D11 teardown
+                # messages are pumped while libVLC finishes stopping.
+                stop_state = pp._begin_async_stop(detach_hwnd=True)
+                if stop_state is None or stop_state.done.is_set():
+                    if getattr(pp, "_vlc_async_stop", None) is stop_state:
+                        pp._vlc_async_stop = None
+                    _attach_and_play()
+                    return
+
+                def _poll_stop_ready():
+                    self._preview_stop_poll_after_id = None
+                    if _is_stale() or not frame.winfo_exists():
+                        return
+                    if stop_state.done.is_set():
+                        if getattr(pp, "_vlc_async_stop", None) is stop_state:
+                            pp._vlc_async_stop = None
+                        _attach_and_play()
+                        return
+                    if (time.monotonic() - stop_state.started_mono) >= 1.5:
+                        logging.error(
+                            "[Preview][VLC] async stop timed out after 1.5s — retiring wedged MediaPlayer"
+                        )
+                        if not pp._retire_wedged_player(recreate=True):
+                            self.show_preview_placeholder("Error playing video.")
+                            return
+                        _attach_and_play()
+                        return
+                    self._preview_stop_poll_after_id = self.after(15, _poll_stop_ready)
+
+                self._preview_stop_poll_after_id = self.after(15, _poll_stop_ready)
 
             except Exception as e:
                 logging.info("[GUI] embed/play failed:%s ", e)
@@ -886,6 +975,7 @@ class InfoPanelFrame(ctk.CTkFrame):
         """
         if self._main_player_open():
             return
+        self._cancel_preview_video_timers()
         self._stop_preview_image_animation()
         self._pending_preview_path = video_path
         self._preview_ticket += 1
@@ -902,25 +992,30 @@ class InfoPanelFrame(ctk.CTkFrame):
                 pass
 
         self._submit_preview_io(worker_file_check)
-        self.after(0, lambda: self._preview_process_ready_queue(0))
+        self._preview_ready_poll_after_id = self.after(
+            0, lambda: self._preview_process_ready_queue(0)
+        )
 
 
 
 
-    def stop_video_preview(self):
-        """Stop current video preview, if running."""
+    def stop_video_preview(self, *, wait: bool = True):
+        """Stop current video preview; ``wait=False`` stays non-blocking for UI switches."""
         self.cancel_pending_preview()
         pp = getattr(self, "preview_player", None)
         if pp is None:
             return
         try:
-            if hasattr(pp, "release_held_media"):
-                pp.release_held_media()
-            elif hasattr(pp, "stop_video"):
-                pp.stop_video()
-            player = getattr(pp, "player", None)
-            if player is not None:
-                embed_vlc_window(player, 0)
+            if wait:
+                if hasattr(pp, "release_held_media"):
+                    pp.release_held_media()
+                elif hasattr(pp, "stop_video"):
+                    pp.stop_video()
+            else:
+                if hasattr(pp, "stop_video_async"):
+                    pp.stop_video_async(detach_hwnd=True)
+                elif hasattr(pp, "stop_video"):
+                    pp.stop_video()
         except Exception as e:
             logging.debug("[InfoPanel] stop_video_preview: %s", e)
 

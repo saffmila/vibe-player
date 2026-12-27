@@ -90,7 +90,9 @@ class FileOperations:
         # 3. Load the image
         if os.path.exists(icon_path):
             try:
-                img = Image.open(icon_path).convert("RGBA")
+                with Image.open(icon_path) as im:
+                    im.load()
+                    img = im.convert("RGBA")
                 img = img.resize(size, Image.LANCZOS)
                 self._folder_icon_cache[key] = img
                 return img
@@ -676,7 +678,7 @@ def create_image_thumbnail(image_path, thumbnail_size, cache_enabled=True, datab
     """Generate or retrieve cached image thumbnail. Registers file in database if provided."""
     source_fp = file_fingerprint(image_path)
     if not overwrite:
-        cached_thumbnail = thumbnail_cache.get(image_path)
+        cached_thumbnail = thumbnail_cache.get(image_path, expected_size=thumbnail_size)
         # print (f"IMAGE THUMB cached_thumbnail {cached_thumbnail}")
         if cached_thumbnail:
             # print (f"create_IMAGE_thumbnail : returning cached thumbnails   {cached_thumbnail}")
@@ -701,10 +703,17 @@ def create_image_thumbnail(image_path, thumbnail_size, cache_enabled=True, datab
             and not overwrite
             and is_thumb_disk_cache_valid(image_path, cache_path)
         ):
-            _cached_img = Image.open(cache_path)
-            _cached_img.load()
+            # Load and copy inside context manager so Windows releases the cache file handle.
+            with Image.open(cache_path) as im:
+                im.load()
+                _cached_img = im.copy()
             thumb = ctk.CTkImage(light_image=_cached_img, dark_image=_cached_img)
-            thumbnail_cache.set(image_path, thumb, fingerprint=source_fp)
+            thumbnail_cache.set(
+                image_path,
+                thumb,
+                fingerprint=source_fp,
+                size=thumbnail_size,
+            )
             return thumb
 
         image = load_pil_image(image_path)
@@ -758,7 +767,10 @@ def create_image_thumbnail(image_path, thumbnail_size, cache_enabled=True, datab
         # After generating the thumbnail
         if thumbnail is not None:
             thumbnail_cache.set(
-                image_path, thumbnail, fingerprint=source_fp or file_fingerprint(image_path)
+                image_path,
+                thumbnail,
+                fingerprint=source_fp or file_fingerprint(image_path),
+                size=thumbnail_size,
             )
         
         # logging.info(f"Thumbnail created and saved at: {cache_path}")
@@ -804,7 +816,7 @@ def create_video_thumbnail(video_path, thumbnail_size, thumbnail_format, capture
     # --- Simplified caching logic ---
     source_fp = file_fingerprint(video_path)
     if not overwrite:
-        cached_thumbnail = thumbnail_cache.get(video_path)
+        cached_thumbnail = thumbnail_cache.get(video_path, expected_size=thumbnail_size)
         if cached_thumbnail:
             # FIX: Return via our helper function
             return _finalize_and_return(cached_thumbnail)
@@ -815,9 +827,17 @@ def create_video_thumbnail(video_path, thumbnail_size, thumbnail_format, capture
             cache_path = os.path.join(cache_dir_path, cache_key)
             
             if is_thumb_disk_cache_valid(video_path, cache_path):
-                image = Image.open(cache_path)
+                # Close the cached JPEG handle deterministically to prevent Windows file locks.
+                with Image.open(cache_path) as im:
+                    im.load()
+                    image = im.copy()
                 thumbnail = ctk.CTkImage(light_image=image, dark_image=image)
-                thumbnail_cache.set(video_path, thumbnail, fingerprint=source_fp)
+                thumbnail_cache.set(
+                    video_path,
+                    thumbnail,
+                    fingerprint=source_fp,
+                    size=thumbnail_size,
+                )
                 
                 # FIX: Return via our helper function when loading from disk too
                 return _finalize_and_return(thumbnail)
@@ -871,7 +891,10 @@ def create_video_thumbnail(video_path, thumbnail_size, thumbnail_format, capture
 
         thumbnail = ctk.CTkImage(light_image=bg, dark_image=bg)
         thumbnail_cache.set(
-            video_path, thumbnail, fingerprint=source_fp or file_fingerprint(video_path)
+            video_path,
+            thumbnail,
+            fingerprint=source_fp or file_fingerprint(video_path),
+            size=thumbnail_size,
         )
 
         # FIX: Even when newly generated, return via our helper function, so video duration gets saved.
@@ -895,7 +918,7 @@ def create_video_thumbnailOld(video_path, thumbnail_size, thumbnail_format, capt
 
     # --- Simplified caching logic ---
     if not overwrite:
-        cached_thumbnail = thumbnail_cache.get(video_path)
+        cached_thumbnail = thumbnail_cache.get(video_path, expected_size=thumbnail_size)
         if cached_thumbnail:
             # --- FIX: Even with cache, ensure file is in DB ---
             if database:
@@ -911,9 +934,11 @@ def create_video_thumbnailOld(video_path, thumbnail_size, thumbnail_format, capt
             cache_path = os.path.join(cache_dir_path, cache_key)
             
             if os.path.exists(cache_path):
-                image = Image.open(cache_path)
+                with Image.open(cache_path) as im:
+                    im.load()
+                    image = im.copy()
                 thumbnail = ctk.CTkImage(light_image=image, dark_image=image)
-                thumbnail_cache.set(video_path, thumbnail)
+                thumbnail_cache.set(video_path, thumbnail, size=thumbnail_size)
                 
                 # --- FIX: Also when loading from disk ---
                 if database:
@@ -961,7 +986,7 @@ def create_video_thumbnailOld(video_path, thumbnail_size, thumbnail_format, capt
         bg.save(cache_path, format="JPEG")
 
         thumbnail = ctk.CTkImage(light_image=bg, dark_image=bg)
-        thumbnail_cache.set(video_path, thumbnail)
+        thumbnail_cache.set(video_path, thumbnail, size=thumbnail_size)
 
         # --- FIX: Write to database ---
         if database:
