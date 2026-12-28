@@ -28,7 +28,7 @@ _CROP_MAX = 768  # keep preview GPU work modest
 _DEFAULT_SCALE = 4.0  # when scale unknown (legacy 256→1024)
 _DEBOUNCE_MS = 280
 _WIN_W = 900
-_WIN_H = 640
+_WIN_H = 740
 _HANDLE_HIT = 12
 _STATUS_IDLE = "#9aa0a6"
 _STATUS_BUSY = "#ffb020"
@@ -51,15 +51,32 @@ class SpandrelPreviewWindow(ctk.CTkToplevel):
         get_job: Callable[[], dict | None],
         on_close: Callable[[], None] | None = None,
         on_preview_timing: Callable[[str, float], None] | None = None,
+        post_process: dict | None = None,
+        on_post_process_change: Callable[[dict], None] | None = None,
+        sharpen_enabled: bool = False,
+        sharpen_amount: int = 35,
+        on_sharpen_change: Callable[[bool, int], None] | None = None,
     ):
         super().__init__(parent)
         self.title("Upscale Preview")
         self.get_job = get_job
         self.on_close = on_close
         self.on_preview_timing = on_preview_timing
+        self.on_post_process_change = on_post_process_change
+        self.on_sharpen_change = on_sharpen_change
+        from spandrel_post_process import normalize_post_process
+
+        if isinstance(post_process, dict):
+            self._post_process = normalize_post_process(post_process)
+        else:
+            self._post_process = normalize_post_process(
+                None,
+                legacy_enabled=sharpen_enabled,
+                legacy_amount=sharpen_amount,
+            )
 
         self.geometry(f"{_WIN_W}x{_WIN_H}")
-        self.minsize(640, 480)
+        self.minsize(640, 560)
         self.resizable(True, True)
         self.transient(parent)
 
@@ -70,6 +87,7 @@ class SpandrelPreviewWindow(ctk.CTkToplevel):
         self._drag_last: tuple[int, int] | None = None
         self._gen = 0
         self._debounce_after = None
+        self._sharpen_after = None
         self._timer_after = None
         self._busy = False
         self._t0 = 0.0
@@ -78,6 +96,9 @@ class SpandrelPreviewWindow(ctk.CTkToplevel):
         self._panning = False
         self._photo_after: ImageTk.PhotoImage | None = None
         self._photo_before_clip: ImageTk.PhotoImage | None = None
+        self._raw_before: Image.Image | None = None
+        self._raw_after: Image.Image | None = None
+        self._raw_left_is_sr = False
         self._last_before: Image.Image | None = None
         self._last_after: Image.Image | None = None
         self._disp_before: Image.Image | None = None
@@ -88,6 +109,8 @@ class SpandrelPreviewWindow(ctk.CTkToplevel):
         self._active_crop_side = 256
         self._last_model_scale = _DEFAULT_SCALE
         self._adapting_crop = False
+        self._syncing_post_process = False
+        self._post_process_panel = None
 
         self._status = ctk.StringVar(value="Ready")
         self._left_caption = ctk.StringVar(value="Original")
@@ -159,7 +182,7 @@ class SpandrelPreviewWindow(ctk.CTkToplevel):
         self._progress.configure(mode="determinate")
 
         foot = ctk.CTkFrame(self, fg_color="transparent")
-        foot.pack(fill="x", padx=12, pady=(0, 12))
+        foot.pack(fill="x", padx=12, pady=(0, 8))
         ctk.CTkButton(
             foot,
             text="Refresh",
@@ -168,9 +191,21 @@ class SpandrelPreviewWindow(ctk.CTkToplevel):
             hover_color="gray25",
             command=lambda: self.schedule_refresh(immediate=True),
         ).pack(side="left")
+
         ctk.CTkButton(foot, text="Close", width=100, command=self.destroy).pack(
             side="right"
         )
+
+        # Live post-process on the cached upscaled crop — no GPU re-run.
+        from spandrel_post_process_ui import PostProcessPanel
+
+        self._post_process_panel = PostProcessPanel(
+            self,
+            initial=self._post_process,
+            on_change=self._on_post_process_panel_change,
+            compact=True,
+        )
+        self._post_process_panel.pack(fill="x", padx=12, pady=(0, 12))
 
         self.protocol("WM_DELETE_WINDOW", self.destroy)
         self.bind("<Destroy>", self._on_destroy, add="+")
@@ -185,6 +220,12 @@ class SpandrelPreviewWindow(ctk.CTkToplevel):
             except Exception:
                 pass
             self._debounce_after = None
+        if self._sharpen_after is not None:
+            try:
+                self.after_cancel(self._sharpen_after)
+            except Exception:
+                pass
+            self._sharpen_after = None
         try:
             if callable(self.on_close):
                 self.on_close()
@@ -210,6 +251,124 @@ class SpandrelPreviewWindow(ctk.CTkToplevel):
         _ = mode
         if refresh:
             self.schedule_refresh(immediate=True)
+
+    # ----------------------------------------------------------- post-process
+    def _current_post_process(self) -> dict:
+        panel = self._post_process_panel
+        if panel is not None:
+            try:
+                return panel.get_settings()
+            except Exception:
+                pass
+        return dict(self._post_process or {})
+
+    def _emit_post_process_change(self) -> None:
+        if self._syncing_post_process:
+            return
+        settings = self._current_post_process()
+        self._post_process = dict(settings)
+        cb = self.on_post_process_change
+        if callable(cb):
+            try:
+                cb(settings)
+            except Exception:
+                logging.debug(
+                    "[SpandrelPreview] post-process callback failed", exc_info=True
+                )
+        # Legacy sharpen callback, if a caller still passes it.
+        legacy = self.on_sharpen_change
+        if callable(legacy):
+            try:
+                enabled = bool(settings.get("enabled"))
+                amount = int(round(float(settings.get("sharpen_strength") or 35)))
+                amount = max(0, min(100, amount))
+                legacy(enabled, amount)
+            except Exception:
+                logging.debug(
+                    "[SpandrelPreview] sharpen callback failed", exc_info=True
+                )
+
+    def _schedule_postprocess(self, *, immediate: bool = False) -> None:
+        if not self.winfo_exists():
+            return
+        if self._sharpen_after is not None:
+            try:
+                self.after_cancel(self._sharpen_after)
+            except Exception:
+                pass
+            self._sharpen_after = None
+        if immediate:
+            self._apply_postprocess()
+        else:
+            self._sharpen_after = self.after(25, self._apply_postprocess)
+
+    def _apply_postprocess(self) -> None:
+        self._sharpen_after = None
+        if not self.winfo_exists():
+            return
+        if self._raw_after is None or self._raw_before is None:
+            return
+        from spandrel_post_process import apply_post_process, post_process_is_active
+
+        settings = self._current_post_process()
+        if post_process_is_active(settings):
+            after = apply_post_process(self._raw_after, settings)
+            before = (
+                apply_post_process(self._raw_before, settings)
+                if self._raw_left_is_sr
+                else self._raw_before
+            )
+        else:
+            before = self._raw_before
+            after = self._raw_after
+        self._last_before = before
+        self._last_after = after
+        try:
+            self._paint_pair(before, after)
+        except Exception:
+            pass
+
+    def _on_post_process_panel_change(self, settings: dict) -> None:
+        if self._syncing_post_process:
+            return
+        self._post_process = dict(settings or {})
+        self._emit_post_process_change()
+        self._schedule_postprocess(immediate=False)
+
+    def set_post_process(self, settings: dict) -> None:
+        """Sync post-process state from the parent Upscale dialog and repaint live."""
+        if not self.winfo_exists():
+            return
+        from spandrel_post_process import normalize_post_process
+
+        pp = normalize_post_process(settings)
+        self._post_process = pp
+        self._syncing_post_process = True
+        try:
+            panel = self._post_process_panel
+            if panel is not None:
+                panel.set_settings(pp)
+        finally:
+            self._syncing_post_process = False
+        self._schedule_postprocess(immediate=False)
+
+    def set_sharpen(self, enabled: bool, amount: int) -> None:
+        """Compat: map legacy sharpen controls onto the shared post-process dict."""
+        from spandrel_post_process import normalize_post_process
+
+        current = self._current_post_process()
+        current["enabled"] = bool(enabled) or bool(current.get("enabled"))
+        if enabled:
+            current["enabled"] = True
+            try:
+                current["sharpen_strength"] = max(
+                    0, min(100, int(round(float(amount or 35))))
+                )
+            except (TypeError, ValueError):
+                current["sharpen_strength"] = 35
+        else:
+            current["enabled"] = False
+        self.set_post_process(normalize_post_process(current))
 
     # ------------------------------------------------------------------ status
     def _set_status(self, text: str, *, kind: str = "idle") -> None:
@@ -659,9 +818,10 @@ class SpandrelPreviewWindow(ctk.CTkToplevel):
                 if compare_other and out_b is not None:
                     self._emit_timing(model_b, t_b)
                     # Left = A, right = B (_paint_pair left strip / full right).
-                    self._last_before = out_a
-                    self._last_after = out_b
-                    self._paint_pair(out_a, out_b)
+                    self._raw_before = out_a
+                    self._raw_after = out_b
+                    self._raw_left_is_sr = True
+                    self._apply_postprocess()
                     msg = (
                         f"A {t_a:.1f}s · B {t_b:.1f}s · "
                         f"{crop_side}×{crop_side} → "
@@ -669,9 +829,10 @@ class SpandrelPreviewWindow(ctk.CTkToplevel):
                     )
                 else:
                     left = crop.resize(out_a.size, Image.Resampling.NEAREST)
-                    self._last_before = left
-                    self._last_after = out_a
-                    self._paint_pair(left, out_a)
+                    self._raw_before = left
+                    self._raw_after = out_a
+                    self._raw_left_is_sr = False
+                    self._apply_postprocess()
                     scale_note = ""
                     if target_scale is not None:
                         scale_note = f" → {target_scale:g}× out"

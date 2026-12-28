@@ -93,7 +93,11 @@ from folder_scroll_state import (
 from statusbar import StatusBar
 from database import Database
 from virtual_folders import load_virtual_folders, save_virtual_folders, add_to_virtual_folder, create_virtual_folder
-from clipboard_file_list import clipboard_has_pastable_paths, clipboard_paste_is_move
+from clipboard_file_list import (
+    clipboard_has_pastable_paths,
+    clipboard_paste_is_move,
+    get_clipboard_file_paths,
+)
 import json
 import sqlite3
 import shutil
@@ -109,8 +113,13 @@ except ImportError:
 from gui_elements import setup_menu
 from gui_elements import save_preferences
 from tkinter import Menu
-from utils import ThumbnailCache
-from utils import get_video_size
+from utils import (
+    ThumbnailCache,
+    clear_video_header_cache,
+    get_video_size,
+    probe_video_header_fast,
+    resolve_directory_path_info,
+)
 import tkinter.font as tkFont
 from debug_overlay import DebugOverlay
 import signal
@@ -559,6 +568,11 @@ class VideoThumbnailPlayer(
         self.executor = ThreadPoolExecutor(max_workers=optimal_workers, thread_name_prefix='ThumbnailWorker')
         # Keep directory listing/sorting responsive even when thumbnail workers are saturated.
         self.io_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='DirLoader')
+        # Dedicated 1-worker pool for virtual-grid metadata probing so it never starves
+        # DirLoader (io_executor); pre-warmed at startup so the UI thread never calls
+        # Thread.start() during folder navigation.
+        self._meta_probe_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='MetadataProbe')
+        self._meta_probe_executor.submit(lambda: None)
         
         logging.info(f"[DEBUG INIT] Thread pool created: id={id(self.executor)}, shutdown={self.executor._shutdown}")
 
@@ -1417,6 +1431,11 @@ class VideoThumbnailPlayer(
                             self.update_panel_info(new_path)
                     except Exception:
                         pass
+                    try:
+                        if getattr(self, "multi_viewer", None) and self.multi_viewer.winfo_exists():
+                            self.multi_viewer.update_video_path(old_path, new_path)
+                    except Exception:
+                        logging.debug("[Rename] multi_viewer.update_video_path failed", exc_info=True)
 
             except Exception as e:
                 logging.error("Rename failed: %s -> %s: %s", old_path, new_path, e)
@@ -1795,6 +1814,8 @@ class VideoThumbnailPlayer(
             and getattr(tw, "video_path", None)
             and _n(getattr(tw, "video_path", "")) == target
         ):
+            if hasattr(tw, "cancel_thumbnail_generation"):
+                tw.cancel_thumbnail_generation()
             wt = getattr(tw, "worker_thread", None)
             if wt is not None and wt.is_alive():
                 wt.join(timeout=4.0)
@@ -2371,6 +2392,11 @@ class VideoThumbnailPlayer(
                     # Prefer in-place VGrid remove: full display_thumbnails clears all
                     # slots and rebuilds (seconds on large folders → blank thumbs).
                     surgical = False
+                    if deleted_ok and getattr(self, "multi_viewer", None) and self.multi_viewer.winfo_exists():
+                        try:
+                            self.multi_viewer.remove_videos(deleted_ok)
+                        except Exception:
+                            logging.debug("[Delete] multi_viewer.remove_videos failed", exc_info=True)
                     if deleted_ok and getattr(self, "_vg_active", False):
                         try:
                             surgical = bool(self._vg_remove_paths(deleted_ok))
@@ -2675,6 +2701,18 @@ class VideoThumbnailPlayer(
 
         menu = tk.Menu(self, tearoff=0)
         _hk = getattr(self, "hotkeys_map", None) or DEFAULT_HOTKEYS
+
+        if isinstance(file_path, str) and file_path.startswith("virtual_library://"):
+            vl_name = file_path.split("://", 1)[1].strip()
+            if vl_name:
+                # Defer native Save As past Tk menu grab release.
+                menu.add_command(
+                    label="Export File List...",
+                    command=lambda name=vl_name: self.after(
+                        1, lambda n=name: self.export_file_list(virtual_library_name=n)
+                    ),
+                )
+                menu.add_separator()
 
         # Add context menu options
         # menu.add_command(label="Add Keywords", command=lambda: self.open_keyword_window(file_path))
@@ -3581,27 +3619,51 @@ class VideoThumbnailPlayer(
         logging.info("Refreshed virtual libraries in the UI.")
 
     def remove_from_virtual_library(self, thumbnails, library_name):
-        # Extract file paths from the selected thumbnails
-        file_paths = [thumbnail[0] for thumbnail in thumbnails if isinstance(thumbnail, tuple) and isinstance(thumbnail[0], str)]
+        file_paths = []
+        for item in thumbnails or ():
+            if isinstance(item, (list, tuple)) and item and isinstance(item[0], str) and item[0]:
+                file_paths.append(item[0])
+            elif isinstance(item, str) and item:
+                file_paths.append(item)
+        if not file_paths:
+            return
 
-        # Load existing virtual folders data
+        remove_norms = {os.path.normcase(os.path.normpath(p)) for p in file_paths}
         data = load_virtual_folders()
 
-        # Remove the selected files from the specified virtual library
-        if library_name in data["virtual_folders"]:
-            data["virtual_folders"][library_name] = [fp for fp in data["virtual_folders"][library_name] if fp not in file_paths]
-
-            # Save the updated virtual folders data
-            save_virtual_folders(data)
-
-            # Refresh the virtual libraries in the UI
-            self.refresh_virtual_libraries()
-            logging.info(f"Removed selected files from virtual library: {library_name}")
-            
-             # Refresh the displayed thumbnails
-            self.display_thumbnails(f"virtual_library://{library_name}")
-        else:
+        if library_name not in data.get("virtual_folders", {}):
             logging.info(f"Library {library_name} not found.")
+            return
+
+        data["virtual_folders"][library_name] = [
+            fp for fp in data["virtual_folders"][library_name]
+            if os.path.normcase(os.path.normpath(fp)) not in remove_norms
+        ]
+        save_virtual_folders(data)
+        logging.info(f"Removed selected files from virtual library: {library_name}")
+
+        if getattr(self, "current_directory", None) != f"virtual_library://{library_name}":
+            return
+
+        if getattr(self, "multi_viewer", None) and self.multi_viewer.winfo_exists():
+            try:
+                self.multi_viewer.remove_videos(file_paths)
+            except Exception:
+                logging.debug("[VirtualLibrary] multi_viewer.remove_videos failed", exc_info=True)
+
+        surgical = False
+        if getattr(self, "_vg_active", False):
+            try:
+                surgical = bool(self._vg_remove_paths(file_paths))
+            except Exception:
+                logging.exception("[VirtualLibrary] Surgical VGrid remove failed")
+                surgical = False
+        if not surgical:
+            self.display_thumbnails(
+                f"virtual_library://{library_name}",
+                force_refresh=False,
+                preserve_scroll=True,
+            )
 
 
     def delete_virtual_library(self, library_name):
@@ -4759,15 +4821,116 @@ class VideoThumbnailPlayer(
         file_info = f"{file_name}\nSize: {file_size} bytes\nModified: {file_mtime}\nKeywords: {keywords} \nRating: {rating}"
         return file_info
 
-    def quick_access_selected(self, event):
-        if time.monotonic() < getattr(self, "_ignore_pointer_navigation_until", 0.0):
+    @staticmethod
+    def _shorten_path_for_tooltip(path: str, max_len: int = 72) -> str:
+        if len(path) <= max_len:
+            return path
+        head = max_len // 2 - 2
+        tail = max_len - head - 3
+        return f"{path[:head]}...{path[-tail:]}"
+
+    def _resolve_clipboard_directory_info(self, *, check_unc: bool = True):
+        """Resolve a directory path from clipboard (CF_HDROP file/folder or plain text)."""
+        try:
+            hdrop_paths = get_clipboard_file_paths()
+        except Exception:
+            hdrop_paths = []
+        if hdrop_paths:
+            hit = resolve_directory_path_info(
+                hdrop_paths[0], allow_file_parent=True, check_unc=check_unc
+            )
+            if hit is not None:
+                return hit, "hdrop"
+
+        try:
+            raw_text = self.clipboard_get()
+        except tk.TclError:
+            return None, "empty"
+        except Exception:
+            return None, "empty"
+
+        hit = resolve_directory_path_info(
+            raw_text, allow_file_parent=True, check_unc=check_unc
+        )
+        return hit, ("text" if hit is not None else "invalid")
+
+    def _apply_quick_access_directory(self, hit) -> bool:
+        target = hit.path
+        logging.info("Opening directory from quick access: %s (from_file=%s)", target, hit.from_file)
+        try:
+            if getattr(self, "quick_access_combo", None) is not None:
+                self.quick_access_combo.set(target)
+        except Exception:
+            pass
+        self.display_thumbnails(target)
+        self.current_directory = target
+        self.select_current_folder_in_tree()
+        if hit.from_file and hasattr(self, "_clipboard_status_flash"):
+            self._clipboard_status_flash(
+                f"Opened file's folder: {self._shorten_path_for_tooltip(target, 64)}",
+                3000,
+            )
+        return True
+
+    def _open_quick_access_directory(
+        self,
+        raw_path: str,
+        *,
+        allow_file_parent: bool = True,
+        notify_invalid: bool = True,
+    ) -> bool:
+        hit = resolve_directory_path_info(
+            raw_path, allow_file_parent=allow_file_parent, check_unc=True
+        )
+        if hit is None:
+            if notify_invalid and hasattr(self, "_clipboard_status_flash"):
+                preview = (raw_path or "").strip().splitlines()[0] if (raw_path or "").strip() else ""
+                if preview:
+                    preview = self._shorten_path_for_tooltip(preview, 60)
+                    self._clipboard_status_flash(f"Folder not found: {preview}", 3500)
+                else:
+                    self._clipboard_status_flash("No valid folder path to open.", 3000)
+            return False
+
+        return self._apply_quick_access_directory(hit)
+
+    def quick_access_selected(self, event=None):
+        is_key_event = isinstance(event, tk.Event)
+        if not is_key_event and time.monotonic() < getattr(
+            self, "_ignore_pointer_navigation_until", 0.0
+        ):
             return
-        selected_path = self.quick_access_combo.get()
+        selected_path = event if isinstance(event, str) else self.quick_access_combo.get()
         logging.info(f"Selected path from quick access: {selected_path}")  # Debug info
-        if os.path.isdir(selected_path):
-            self.display_thumbnails(selected_path)
-            self.current_directory = selected_path
-            self.select_current_folder_in_tree()
+        self._open_quick_access_directory(
+            selected_path, allow_file_parent=True, notify_invalid=True
+        )
+
+    def paste_and_go_directory(self):
+        """One-click Paste & Go: read clipboard (text or Explorer copy), clean path, and open."""
+        hit, source = self._resolve_clipboard_directory_info(check_unc=True)
+        if hit is None:
+            if hasattr(self, "_clipboard_status_flash"):
+                msg = (
+                    "Clipboard is empty."
+                    if source == "empty"
+                    else "Clipboard does not contain a valid folder path."
+                )
+                self._clipboard_status_flash(msg, 3500)
+            return
+        self._apply_quick_access_directory(hit)
+
+    def get_paste_dir_tooltip_text(self) -> str:
+        """Dynamic tooltip preview showing the resolved folder currently on the clipboard."""
+        hit, _ = self._resolve_clipboard_directory_info(check_unc=False)
+        if hit is None:
+            return "Paste & Go\nClipboard has no valid folder path"
+        short = self._shorten_path_for_tooltip(hit.path, 72)
+        if hit.unchecked_unc:
+            return f"Paste & Go (network):\n{short}"
+        if hit.from_file:
+            return f"Paste & Go (file's folder):\n{short}"
+        return f"Paste & Go:\n{short}"
             
   
         
@@ -4930,6 +5093,12 @@ class VideoThumbnailPlayer(
             shutdown_seedvr2_worker_host()
         except Exception:
             logging.debug("[SeedVR2] worker shutdown on close failed", exc_info=True)
+        try:
+            meta_ex = getattr(self, "_meta_probe_executor", None)
+            if meta_ex is not None:
+                meta_ex.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            logging.debug("[VGrid] metadata probe executor shutdown failed", exc_info=True)
 
         self.destroy()
 
@@ -6350,6 +6519,7 @@ class VideoThumbnailPlayer(
         if not dir_path:
             return "break"
         self._thumb_grid_suppress_decode_until_nav = False
+        clear_video_header_cache()
         logging.info("Soft refresh of current directory: %s", dir_path)
 
         # Tree first (sync). Suppress <<TreeviewSelect>> so selection_set inside
@@ -6657,7 +6827,14 @@ class VideoThumbnailPlayer(
         self.display_thumbnails(path)
             
    
-    def sort_thumbnails(self, files_list, sort_option=None, filter_option=None, sort_reverse=None):
+    def sort_thumbnails(
+        self,
+        files_list,
+        sort_option=None,
+        filter_option=None,
+        sort_reverse=None,
+        render_id=None,
+    ):
         """sort_option, filter_option, sort_reverse: pass when called from worker thread (avoids Tkinter from non-main thread)."""
         if sort_option is None:
             sort_option = self.sort_option.get()
@@ -6669,6 +6846,12 @@ class VideoThumbnailPlayer(
         # Reverse is a toggle in the dropdown, never a sort key.
         if sort_option and ("Reverse order" in str(sort_option) or str(sort_option).startswith("↕")):
             sort_option = getattr(self, "_last_sort_key", None) or "Filename"
+
+        # Filter files based on the filter option before DB/header probing
+        if filter_option == "Images":
+            files_list = [f for f in files_list if f['path'].lower().endswith(IMAGE_FORMATS)]
+        elif filter_option == "Videos":
+            files_list = [f for f in files_list if f['path'].lower().endswith(VIDEO_FORMATS)]
 
         rating_by_path: dict[str, int] = {}
         area_by_path: dict[str, int] = {}
@@ -6700,10 +6883,9 @@ class VideoThumbnailPlayer(
                     except (TypeError, ValueError):
                         rating_by_path[path] = 0
             else:
-                # Dimensions: DB first (instant). get_vidsize is False on purpose so most
-                # videos land with NULL width/height — without persisting probes here,
-                # every folder open re-opens OpenCV for each file (~25ms * N).
-                missing: list[str] = []
+                # Dimensions: DB first (instant). Missing rows are probed once via
+                # probe_video_header_fast / PIL and persisted in bulk so subsequent sorts are instant.
+                missing: list[tuple[str, dict | None]] = []
                 for path in paths:
                     rec = _bulk_rec(path)
                     try:
@@ -6714,24 +6896,52 @@ class VideoThumbnailPlayer(
                     if w > 0 and h > 0:
                         area_by_path[path] = w * h
                     else:
-                        missing.append(path)
+                        missing.append((path, rec))
 
-                for path in missing:
+                pending_db_updates: list[dict] = []
+                for path, rec in missing:
+                    if render_id is not None and getattr(self, "_render_id", None) != render_id:
+                        if pending_db_updates:
+                            try:
+                                self.database.update_file_metadata_bulk(pending_db_updates)
+                            except Exception:
+                                pass
+                            pending_db_updates.clear()
+                        break
+
                     area = 0
+                    lower = path.lower()
                     try:
-                        dims = self.get_video_dimensions(path)
-                        if isinstance(dims, tuple) and len(dims) >= 2:
-                            w = int(dims[0] or 0)
-                            h = int(dims[1] or 0)
+                        if lower.endswith(IMAGE_FORMATS):
+                            w, h = get_pil_image_size(path)
+                            w, h = int(w or 0), int(h or 0)
                             if w > 0 and h > 0:
                                 area = w * h
-                                try:
-                                    self.database.update_file_metadata(path, width=w, height=h)
-                                except Exception:
-                                    pass
+                                pending_db_updates.append({"path": path, "width": w, "height": h})
+                        else:
+                            w, h, dur = probe_video_header_fast(path)
+                            if w > 0 and h > 0:
+                                area = w * h
+                                upd: dict = {"path": path, "width": w, "height": h}
+                                if dur > 0 and not (rec or {}).get("duration"):
+                                    upd["duration"] = dur
+                                pending_db_updates.append(upd)
                     except Exception:
                         pass
                     area_by_path[path] = area
+
+                    if len(pending_db_updates) >= 64:
+                        try:
+                            self.database.update_file_metadata_bulk(pending_db_updates)
+                        except Exception:
+                            pass
+                        pending_db_updates.clear()
+
+                if pending_db_updates:
+                    try:
+                        self.database.update_file_metadata_bulk(pending_db_updates)
+                    except Exception:
+                        pass
 
         def sort_key(f):
             if f['is_folder']:
@@ -6752,7 +6962,7 @@ class VideoThumbnailPlayer(
                             mtime = os.path.getmtime(path)
                         return (1, mtime)
                     elif sort_option == "Dimensions":
-                        return (1, area_by_path.get(path, 0))
+                        return (1, area_by_path.get(path, 0), f['name'].lower())
                     elif sort_option == "File Type":
                         return (1, os.path.splitext(path)[-1].lower())
                     elif sort_option == "Rating":
@@ -6763,12 +6973,6 @@ class VideoThumbnailPlayer(
                 except Exception as e:
                     logging.info(f"Error sorting {f['name']} by {sort_option}: {e}")
                     return (1, f['name'].lower())
-
-        # Filter files based on the filter option
-        if filter_option == "Images":
-            files_list = [f for f in files_list if f['path'].lower().endswith(IMAGE_FORMATS)]
-        elif filter_option == "Videos":
-            files_list = [f for f in files_list if f['path'].lower().endswith(VIDEO_FORMATS)]
 
         # Filter files based on the selected rating
         if hasattr(self, 'selected_rating') and self.selected_rating > 0:
@@ -6793,24 +6997,8 @@ class VideoThumbnailPlayer(
                 return get_pil_image_size(file_path)
             except Exception:
                 return 0, 0
-        if lower.endswith((
-            ".wmv", ".avi", ".mpg", ".mpeg", ".vob", ".m2v", ".m1v", ".ts", ".mts", ".m2ts"
-        )):
-            return 0, 0
-        cap = None
-        try:
-            cap = cv2.VideoCapture(file_path)
-            if cap.isOpened():
-                width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-                height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-                return width, height
-            return 0, 0
-        finally:
-            if cap is not None:
-                try:
-                    cap.release()
-                except Exception:
-                    pass
+        w, h, _dur = probe_video_header_fast(file_path)
+        return w, h
 
 
     #function to synchronize, if i slect folder in thumb view so will be synced in left tree

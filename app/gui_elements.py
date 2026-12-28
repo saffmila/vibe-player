@@ -13,7 +13,7 @@ import time
 import tkinter as tk
 from tkinter import ttk
 from typing import Any, Callable
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 from tkinter import Menu, messagebox, filedialog
 import shutil
 import json
@@ -22,7 +22,7 @@ import customtkinter as ctk
 
 from app_settings import TaggingSettings
 from folder_favorites import build_favorites_menu, rebuild_favorites_menu
-from utils import create_menu
+from utils import Tooltip, create_menu
 import logging
 from hotkeys import (
     DEFAULT_HOTKEYS,
@@ -1306,6 +1306,11 @@ def build_file_menu(app, *_):
         label="Batch Convert / Rename...",
         command=app.open_batch_convert_dialog,
     )
+    # Defer Save As past menu grab release so Windows does not stall the dialog.
+    file_menu.add_command(
+        label="Export File List...",
+        command=lambda: app.after(1, app.export_file_list),
+    )
     file_menu.add_separator()
     file_menu.add_command(label="Exit program", command=app.exit_program)
     return file_menu
@@ -2454,6 +2459,62 @@ def update_vlc_settings(app):
         messagebox.showinfo("Settings Updated", "Please restart the video player for changes to take effect.")
 
 
+def _draw_thin_clipboard(color: tuple[int, int, int, int], size: int = 128) -> Image.Image:
+    """Thin line-art clipboard, supersampled so it stays light at toolbar size."""
+    canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    stroke = 4
+    draw.rounded_rectangle((30, 32, 98, 114), radius=11, outline=color, width=stroke)
+    draw.rounded_rectangle((50, 16, 78, 40), radius=7, outline=color, width=stroke)
+    draw.rounded_rectangle((46, 64, 82, 68), radius=2, fill=color)
+    draw.rounded_rectangle((46, 82, 74, 86), radius=2, fill=color)
+    return canvas
+
+
+def _recolor_rgba_keep_alpha(img: Image.Image, color: tuple[int, int, int, int]) -> Image.Image:
+    src = img.convert("RGBA")
+    recolored = Image.new("RGBA", src.size, color)
+    recolored.putalpha(src.getchannel("A"))
+    return recolored
+
+
+def _build_paste_dir_icons(icons_dir: str, size: int = 16) -> tuple[ctk.CTkImage, ctk.CTkImage]:
+    """Idle (muted gray) + hover (blue) clipboard icons. Optional ``paste.png`` overrides the glyph."""
+    icon_path = os.path.join(icons_dir, "paste.png")
+    if os.path.isfile(icon_path):
+        idle_src = Image.open(icon_path).convert("RGBA")
+        hover_src = _recolor_rgba_keep_alpha(idle_src, (74, 157, 232, 255))
+    else:
+        idle_src = _draw_thin_clipboard((196, 196, 196, 230))
+        hover_src = _draw_thin_clipboard((74, 157, 232, 255))
+    idle = ctk.CTkImage(light_image=idle_src, dark_image=idle_src, size=(size, size))
+    hover = ctk.CTkImage(light_image=hover_src, dark_image=hover_src, size=(size, size))
+    return idle, hover
+
+
+def _bind_paste_dir_icon(widget, app) -> None:
+    """Icon-only Paste & Go: blue on hover, click opens the clipboard folder."""
+
+    def _on_enter(_event=None):
+        try:
+            widget.configure(image=app.paste_icon_hover)
+        except Exception:
+            pass
+
+    def _on_leave(_event=None):
+        try:
+            widget.configure(image=app.paste_icon)
+        except Exception:
+            pass
+
+    def _on_click(_event=None):
+        app.paste_and_go_directory()
+
+    widget.bind("<Enter>", _on_enter, add="+")
+    widget.bind("<Leave>", _on_leave, add="+")
+    widget.bind("<Button-1>", _on_click, add="+")
+
+
 def setup_gui(app):
     """
     Initializes and sets up the main graphical user interface components.
@@ -2496,8 +2557,54 @@ def setup_gui(app):
         border_color=dropdown_frame_color,
         button_color=dropdown_button_color
     )
-    app.quick_access_combo.pack(side=ctk.LEFT, padx=(5, 10), pady=8)
     app.quick_access_combo.bind("<Return>", app.quick_access_selected)
+
+    # --- Paste & Go (icon only, leftmost in the toolbar) ---
+    try:
+        app.paste_icon, app.paste_icon_hover = _build_paste_dir_icons(icons_dir, size=16)
+        app.paste_dir_button = ctk.CTkLabel(
+            app.toolbar_frame,
+            image=app.paste_icon,
+            text="",
+            width=18,
+            height=22,
+            fg_color="transparent",
+            cursor="hand2",
+        )
+        app.paste_dir_button.pack(side=ctk.LEFT, padx=(8, 4), pady=5)
+        _bind_paste_dir_icon(app.paste_dir_button, app)
+    except Exception as e:
+        logging.error(f"[GUI-ERROR] Failed to build paste icon: {e}")
+        app.paste_dir_button = ctk.CTkLabel(
+            app.toolbar_frame,
+            text="⎘",
+            text_color="#c4c4c4",
+            width=18,
+            height=22,
+            fg_color="transparent",
+            cursor="hand2",
+        )
+        app.paste_dir_button.pack(side=ctk.LEFT, padx=(8, 4), pady=5)
+        app.paste_dir_button.bind(
+            "<Enter>",
+            lambda _e: app.paste_dir_button.configure(text_color="#4a9de8"),
+            add="+",
+        )
+        app.paste_dir_button.bind(
+            "<Leave>",
+            lambda _e: app.paste_dir_button.configure(text_color="#c4c4c4"),
+            add="+",
+        )
+        app.paste_dir_button.bind(
+            "<Button-1>", lambda _e: app.paste_and_go_directory(), add="+"
+        )
+    app._paste_dir_tooltip = Tooltip(
+        app.paste_dir_button,
+        app.get_paste_dir_tooltip_text,
+        delay_ms=350,
+        anchor="w",
+    )
+    app.quick_access_combo.pack(side=ctk.LEFT, padx=(2, 8), pady=8)
 
     # --- Parent Directory Button ---
     try:
@@ -3844,6 +3951,12 @@ def apply_file_info_display(app, saved) -> None:
         vars_map["all_fields"].set(all_checked)
 
 
+def _spandrel_post_process_for_save(app) -> dict:
+    from spandrel_post_process import post_process_from_controller
+
+    return post_process_from_controller(app)
+
+
 def save_preferences(app,thumbnail_format,cache_path,auto_play,memory_cache,capture_method,video_output,audio_output,hardware_decoding,audio_device,thumbnail_size,thumbnail_time):
     selected_audio_device = app.audio_device_var.get()
     audio_device_id = selected_audio_device.split('(')[-1].strip(')')
@@ -3861,6 +3974,7 @@ def save_preferences(app,thumbnail_format,cache_path,auto_play,memory_cache,capt
             if _sort_val not in _sort_keys:
                 _sort_val = "Filename"
 
+    _sp_pp = _spandrel_post_process_for_save(app)
     preferences = {
         "capture_method": app.capture_method_var.get(),
         "thumbnail_size": f"{app.thumbnail_size[0]}x{app.thumbnail_size[1]}",
@@ -4034,6 +4148,11 @@ def save_preferences(app,thumbnail_format,cache_path,auto_play,memory_cache,capt
             .lstrip("-")
             .isdigit()
             else 3
+        ),
+        "spandrel_post_process": dict(_sp_pp),
+        "spandrel_sharpen_enabled": bool(_sp_pp.get("enabled")),
+        "spandrel_sharpen_amount": max(
+            0, min(100, int(round(float(_sp_pp.get("sharpen_strength") or 35))))
         ),
         "spandrel_model_meta": (
             getattr(app, "spandrel_model_meta", None)

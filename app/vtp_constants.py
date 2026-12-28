@@ -32,6 +32,7 @@ IMAGE_FORMATS = (
     ".bmp",
     ".gif",
     ".webp",
+    ".avif",
     ".tif",
     ".tiff",
     ".psd",

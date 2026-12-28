@@ -13,6 +13,14 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from spandrel_post_process import (
+    default_post_process,
+    format_post_process_bits,
+    legacy_sharpen_value,
+    normalize_post_process,
+    post_process_from_mapping,
+)
+
 _FORMAT_MENU = {
     "png": "PNG",
     "jpg": "JPEG",
@@ -136,6 +144,8 @@ def preset_menu_label(preset: dict[str, Any]) -> str:
     if fmt == "jpeg":
         fmt = "jpg"
     parts.append(_FORMAT_MENU.get(fmt, "PNG"))
+    for bit in format_post_process_bits(post_process_from_mapping(preset)):
+        parts.append(bit[:1].upper() + bit[1:] if bit else bit)
     return "  ·  ".join(parts)
 
 
@@ -168,6 +178,8 @@ def _normalize_one(item: dict[str, Any]) -> dict[str, Any] | None:
         fmt = "jpg"
     if fmt not in ("png", "jpg", "tiff", "webp"):
         fmt = "png"
+    post_process = post_process_from_mapping(item)
+    sharpen = legacy_sharpen_value(post_process)
     out: dict[str, Any] = {
         "name": name,
         "model": model,
@@ -177,6 +189,8 @@ def _normalize_one(item: dict[str, Any]) -> dict[str, Any] | None:
         "tiling": bool(item.get("tiling", False)),
         "tile_size": tile,
         "output_format": fmt,
+        "sharpen": sharpen,
+        "post_process": post_process,
     }
     bid = str(item.get("builtin_id") or "").strip()
     if bid:
@@ -333,11 +347,13 @@ def preset_to_options(
     tile_cap: int = 0,
     session_scale_mode: str | None = None,
     session_custom_scale: float | None = None,
+    session_sharpen: int = 0,
+    session_post_process: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build ``start_fast_upscale_batch`` options from a favorite preset.
 
-    Built-in presets use session Output scale (not the catalog's scale fields).
-    User favorites keep their saved scale. Tiling / GPU / folder stay session-only.
+    Built-in presets use session Output scale and post-process.
+    User favorites keep their saved scale and post-process. Tiling / GPU / folder stay session-only.
     """
     model = str(preset.get("model") or "").strip()
     models_dir = str(preset.get("models_dir") or "").strip() or None
@@ -347,8 +363,16 @@ def preset_to_options(
         cap = 0
     if is_builtin_preset(preset):
         target = target_scale_from_mode(session_scale_mode, session_custom_scale)
+        if isinstance(session_post_process, dict):
+            post_process = normalize_post_process(session_post_process)
+        else:
+            post_process = normalize_post_process(
+                None, legacy_sharpen=session_sharpen
+            )
     else:
         target = target_scale_from_preset(preset)
+        post_process = post_process_from_mapping(preset)
+    sharpen = legacy_sharpen_value(post_process)
     return {
         "backend_id": "spandrel",
         "output_dir": output_dir,
@@ -362,5 +386,7 @@ def preset_to_options(
         "target_scale": target,
         "suffix": model_stem_suffix(model),
         "output_format": str(preset.get("output_format") or "png"),
+        "sharpen": sharpen,
+        "post_process": post_process or default_post_process(),
         "unload_after": True,
     }

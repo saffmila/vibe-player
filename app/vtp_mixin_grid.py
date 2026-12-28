@@ -55,7 +55,11 @@ from video_operations import VideoPlayer
 from video_convert import open_convert_video_dialog
 from video_crop_dialog import open_video_crop_dialog
 from video_merge import open_merge_videos_dialog
-from utils import get_video_size
+from utils import (
+    get_cached_video_dimensions,
+    get_video_size,
+    probe_video_header_fast,
+)
 from vtp_constants import IMAGE_FORMATS, VIDEO_FORMATS, preview_skip_subdir
 from virtual_folders import load_virtual_folders
 from hotkeys import DEFAULT_HOTKEYS, menu_accel, rename_accelerators_label
@@ -572,7 +576,11 @@ class VtpGridMixin:
         t_sort0 = time.perf_counter()
         try:
             sorted_items = self.sort_thumbnails(
-                video_files_list, sort_option, filter_option, sort_reverse=sort_reverse
+                video_files_list,
+                sort_option,
+                filter_option,
+                sort_reverse=sort_reverse,
+                render_id=render_id,
             )
         except Exception as e:
             logging.error(
@@ -5195,6 +5203,10 @@ class VtpGridMixin:
             label="Copy full file path",
             command=lambda fp=file_path: self.copy_full_file_path_as_text(fp),
         )
+        menu.add_command(
+            label="Export File List...",
+            command=lambda: self.after(1, self.export_file_list),
+        )
         _cut_opts = {"label": "Cut", "command": lambda fp=file_path: self.copy_thumb_paths_to_clipboard(fp, cut=True)}
         if _ct:
             _cut_opts["accelerator"] = _ct
@@ -6061,6 +6073,24 @@ class VtpGridMixin:
                     elif stale:
                         # Don't show bogus thumbnail WxH; async probe will fill real size.
                         width, height = None, None
+            elif is_video and not (width and height):
+                cached_dims = get_cached_video_dimensions(file_path)
+                if cached_dims is not None:
+                    width, height = cached_dims
+                elif allow_disk_probe:
+                    w, h, dur = probe_video_header_fast(file_path)
+                    if w > 0 and h > 0:
+                        width, height = w, h
+                        if hasattr(self, "database") and self.database:
+                            try:
+                                upd_kwargs = {"width": w, "height": h}
+                                if dur > 0 and not (db_entry or {}).get("duration"):
+                                    upd_kwargs["duration"] = dur
+                                self.database.update_file_metadata(file_path, **upd_kwargs)
+                                if db_entry is not None:
+                                    db_entry.update(upd_kwargs)
+                            except Exception:
+                                pass
 
             if width and height:
                 info_texts.append((f"{width}x{height}", meta_color))

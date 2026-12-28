@@ -12,6 +12,7 @@ Two slot types for Wide folder mode:
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import math
 import os
@@ -32,6 +33,11 @@ from file_operations import (
     get_video_duration_mediainfo,
 )
 from image_loader import get_pil_image_size
+from utils import (
+    get_cached_video_dimensions,
+    is_video_header_cached,
+    probe_video_header_fast,
+)
 from vtp_constants import VIDEO_FORMATS, IMAGE_FORMATS, preview_skip_subdir
 
 _OVERSCAN_ROWS = 3
@@ -1282,8 +1288,7 @@ class VtpVirtualGridMixin:
             item["_vg_info_key"] = self._vg_info_state_key
 
     def _vg_collect_metadata_probe_jobs(self) -> list[dict]:
-        """Paths that still need a background PIL/mediainfo probe for captions."""
-        jobs: list[dict] = []
+        """Paths that still need a background PIL/MediaInfo probe for captions."""
         vars_map = getattr(self, "file_info_vars", {}) or {}
         want_dims = False
         want_dur = False
@@ -1296,21 +1301,44 @@ class VtpVirtualGridMixin:
         except Exception:
             want_dur = False
         if not want_dims and not want_dur:
-            return jobs
+            return []
 
-        for item in self._vg_data:
+        visible_idxs: set[int] = set()
+        for slot in getattr(self, "_vg_std_pool", ()) or ():
+            try:
+                idx = int(slot.get("data_idx", -1))
+            except (TypeError, ValueError):
+                idx = -1
+            if idx >= 0:
+                visible_idxs.add(idx)
+
+        visible_jobs: list[dict] = []
+        other_jobs: list[dict] = []
+        for idx, item in enumerate(self._vg_data):
             fp = item.get("path")
             if not fp or item.get("is_folder"):
                 continue
             lower = fp.lower()
+            is_video = lower.endswith(VIDEO_FORMATS)
+            is_image = lower.endswith(IMAGE_FORMATS)
+            if not is_video and not is_image:
+                continue
+
             entry = item.get("_vg_db_entry") or {}
             need_dims = False
             need_dur = False
-            if want_dims and lower.endswith(IMAGE_FORMATS):
-                w, h = entry.get("width"), entry.get("height")
-                if not (w and h) or self._image_db_dims_look_stale(w, h):
-                    need_dims = True
-            if want_dur and lower.endswith(VIDEO_FORMATS):
+            if want_dims:
+                if is_image:
+                    w, h = entry.get("width"), entry.get("height")
+                    if not (w and h) or self._image_db_dims_look_stale(w, h):
+                        need_dims = True
+                elif is_video:
+                    w, h = entry.get("width"), entry.get("height")
+                    if not (w and h):
+                        # Skip files already probed in this session that yielded 0x0 (corrupt/audio-only).
+                        if not is_video_header_cached(fp) or get_cached_video_dimensions(fp) is not None:
+                            need_dims = True
+            if want_dur and is_video:
                 try:
                     dur = float(entry.get("duration") or 0.0)
                 except (TypeError, ValueError):
@@ -1318,8 +1346,18 @@ class VtpVirtualGridMixin:
                 if dur <= 0:
                     need_dur = True
             if need_dims or need_dur:
-                jobs.append({"path": fp, "dims": need_dims, "duration": need_dur})
-        return jobs
+                job = {
+                    "path": fp,
+                    "dims": need_dims,
+                    "duration": need_dur,
+                    "is_video": is_video,
+                    "has_db_dur": bool(entry.get("duration")),
+                }
+                if idx in visible_idxs:
+                    visible_jobs.append(job)
+                else:
+                    other_jobs.append(job)
+        return visible_jobs + other_jobs
 
     def _vg_start_async_metadata_probe(self) -> None:
         """Heal missing/stale duration & dimensions off the UI thread, then refresh labels."""
@@ -1338,62 +1376,115 @@ class VtpVirtualGridMixin:
         )
 
         def _worker():
-            updates: list[dict] = []
+            batch: list[dict] = []
+            total_updated = 0
             t0 = time.perf_counter()
-            for job in jobs:
+            last_flush = t0
+
+            def _is_stale() -> bool:
                 if probe_gen != getattr(self, "_vg_meta_probe_gen", 0):
-                    return
+                    return True
                 if render_id and render_id != getattr(self, "_render_id", 0):
+                    return True
+                if getattr(self, "stop_requested", False):
+                    return True
+                return False
+
+            def _flush_batch(apply_ui: bool) -> None:
+                nonlocal total_updated, last_flush
+                if not batch:
                     return
-                fp = job["path"]
-                upd: dict = {"path": fp}
-                if job.get("dims"):
+                to_send = list(batch)
+                batch.clear()
+                last_flush = time.perf_counter()
+                total_updated += len(to_send)
+
+                if hasattr(self, "database") and self.database:
                     try:
-                        w, h = get_pil_image_size(fp)
-                        upd["width"] = int(w)
-                        upd["height"] = int(h)
-                        if hasattr(self, "database") and self.database:
-                            self.database.update_file_metadata(fp, width=w, height=h)
+                        self.database.update_file_metadata_bulk(to_send)
+                    except Exception:
+                        logging.debug("[VGrid] bulk metadata write failed", exc_info=True)
+
+                if apply_ui and not _is_stale():
+                    try:
+                        self.after(
+                            0,
+                            lambda u=to_send, g=probe_gen, r=render_id: self._vg_apply_probed_metadata(
+                                u, g, r
+                            ),
+                        )
                     except Exception:
                         pass
-                if job.get("duration"):
-                    try:
-                        dur = float(get_video_duration_mediainfo(fp) or 0.0)
-                    except Exception:
-                        dur = 0.0
-                    if dur > 0:
-                        upd["duration"] = dur
-                        if hasattr(self, "database") and self.database:
+
+            for job in jobs:
+                if _is_stale():
+                    # Persist already-probed items before exiting so progress isn't lost.
+                    _flush_batch(apply_ui=False)
+                    return
+
+                fp = job["path"]
+                upd: dict = {"path": fp}
+                if job.get("is_video"):
+                    w, h, dur = probe_video_header_fast(fp)
+                    if job.get("dims") and w > 0 and h > 0:
+                        upd["width"] = w
+                        upd["height"] = h
+                    if job.get("duration"):
+                        if dur <= 0:
                             try:
-                                self.database.update_file_metadata(fp, duration=dur)
+                                dur = float(get_video_duration_mediainfo(fp) or 0.0)
                             except Exception:
-                                pass
+                                dur = 0.0
+                        if dur > 0:
+                            upd["duration"] = dur
+                    elif dur > 0 and not job.get("has_db_dur"):
+                        upd["duration"] = dur
+                elif job.get("dims"):
+                    try:
+                        w, h = get_pil_image_size(fp)
+                        w_i, h_i = int(w), int(h)
+                        if w_i > 0 and h_i > 0:
+                            upd["width"] = w_i
+                            upd["height"] = h_i
+                    except Exception:
+                        pass
+
                 if len(upd) > 1:
-                    updates.append(upd)
+                    batch.append(upd)
+
+                if len(batch) >= 16 or (batch and (time.perf_counter() - last_flush) >= 0.15):
+                    _flush_batch(apply_ui=True)
+
+            _flush_batch(apply_ui=True)
             logging.info(
                 "[VGrid] Async metadata probe done: %d/%d updated in %.3fs (gen=%s)",
-                len(updates),
+                total_updated,
                 len(jobs),
                 time.perf_counter() - t0,
                 probe_gen,
             )
-            if not updates:
-                return
-            if probe_gen != getattr(self, "_vg_meta_probe_gen", 0):
-                return
-            if render_id and render_id != getattr(self, "_render_id", 0):
-                return
-            try:
-                self.after(
-                    0,
-                    lambda u=updates, g=probe_gen, r=render_id: self._vg_apply_probed_metadata(
-                        u, g, r
-                    ),
-                )
-            except Exception:
-                pass
 
-        threading.Thread(target=_worker, daemon=True, name="vg-meta-probe").start()
+        # Dedicated 1-worker pool so background metadata probing never starves
+        # the 2-worker DirLoader (io_executor) during folder navigation.
+        ex = getattr(self, "_meta_probe_executor", None)
+        if ex is not None:
+            try:
+                ex.submit(_worker)
+            except Exception:
+                logging.debug("[VGrid] metadata probe submit failed", exc_info=True)
+            return
+
+        ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="MetadataProbe")
+        self._meta_probe_executor = ex
+        try:
+            from tk_font_gc_fix import spawn as _ui_spawn
+
+            _ui_spawn(ex.submit, _worker)
+        except Exception:
+            try:
+                ex.submit(_worker)
+            except Exception:
+                logging.debug("[VGrid] metadata probe submit failed", exc_info=True)
 
     def _vg_apply_probed_metadata(
         self, updates: list[dict], probe_gen: int, render_id: int
@@ -2750,7 +2841,19 @@ class VtpVirtualGridMixin:
             except Exception:
                 pass
 
-        threading.Thread(target=_mark_worker, daemon=True).start()
+        # Never Thread(...).start() from the Tk main thread here.
+        # start() blocks on _started.wait(); concurrent ImageTk.__del__ → tk.call
+        # from another thread then deadlocks the UI (see UI-HANG dumps after
+        # "All N items cached" → _vg_try_finish_folder_cache_mark).
+        # Pool submit reuses live workers and does not wait on thread bootstrap.
+        ex = getattr(self, "io_executor", None) or getattr(self, "executor", None)
+        if ex is None:
+            logging.debug("[VGrid] folder cache mark skipped (no executor)")
+            return
+        try:
+            ex.submit(_mark_worker)
+        except Exception:
+            logging.debug("[VGrid] folder cache mark submit failed", exc_info=True)
 
     def _vg_try_finish_folder_cache_mark(self, render_id) -> None:
         """When async generation for this view is done, set DB/tree green for current_directory."""
@@ -3104,6 +3207,14 @@ class VtpVirtualGridMixin:
             if self._vg_norm_path(v.get("path", "")) not in dead
         ]
         self._vg_folder_count = sum(1 for v in self._vg_data if v.get("is_folder"))
+        try:
+            self.current_path_map = {
+                v.get("path"): i
+                for i, v in enumerate(self.video_files)
+                if v.get("path")
+            }
+        except Exception:
+            pass
         self._vg_index_data()
 
         for key in list(getattr(self, "thumbnail_labels", {}) or ()):
@@ -3161,18 +3272,23 @@ class VtpVirtualGridMixin:
         self._vg_visible_wide_slots_by_path.clear()
         self._vg_last_first_row = -1
 
+        old_sr = float(getattr(self, "_vg_scrollregion_h", 0) or 0)
         try:
-            frac = float(self.canvas.yview()[0])
+            old_frac = float(self.canvas.yview()[0])
         except Exception:
-            frac = 0.0
-        frac = max(0.0, min(1.0, frac))
+            old_frac = 0.0
+        old_frac = max(0.0, min(1.0, old_frac))
+        old_scroll_px = old_frac * old_sr
 
         self._vg_recalc()
+        new_sr = float(getattr(self, "_vg_scrollregion_h", 0) or 0)
+        canvas_h = float(getattr(self, "_vg_canvas_h", 0) or 0)
+        scroll_px = min(old_scroll_px, max(0.0, new_sr - canvas_h))
+        new_frac = (scroll_px / new_sr) if new_sr > 0 else 0.0
         try:
-            self.canvas.yview_moveto(frac)
+            self.canvas.yview_moveto(new_frac)
         except Exception:
             pass
-        scroll_px = frac * float(getattr(self, "_vg_scrollregion_h", 0) or 1)
         self._vg_layout_slots(scroll_px)
         try:
             self._vg_reapply_selection()
@@ -3217,8 +3333,6 @@ class VtpVirtualGridMixin:
 
         self._vg_index_data()
         self._vg_warm_item_metadata()
-        # PIL/mediainfo for missing dims/duration must not run on the UI thread.
-        self._vg_start_async_metadata_probe()
 
         if hasattr(self, "scrollable_frame_window_id"):
             try:
@@ -3285,6 +3399,8 @@ class VtpVirtualGridMixin:
             self.canvas.yview_moveto(0)
             scroll_px = 0.0
         self._vg_layout_slots(scroll_px)
+        # Run after _vg_layout_slots so visible slot data_idx items are prioritized first.
+        self._vg_start_async_metadata_probe()
 
         logging.info("[VGrid] Activated: %d items (wide=%s, folders=%d), pool std=%d wide=%d",
                      len(video_files), self._vg_is_wide, self._vg_folder_count,

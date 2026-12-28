@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -25,6 +27,200 @@ from caption_editor_widget import (
     transfer_caption_sidecar,
 )
 from vtp_constants import IMAGE_FORMATS, VIDEO_FORMATS
+
+
+_WIN_RESERVED_BASENAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def sanitize_export_filename(name: str | None, *, fallback: str = "file_list.txt") -> str:
+    """Return a Windows-safe ``<name>_files.txt`` filename or ``fallback``."""
+    cleaned = str(name or "").strip()
+    if not cleaned:
+        return fallback
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    cleaned = re.sub(r"_+", "_", cleaned).strip(" ._")
+    if not cleaned:
+        return fallback
+
+    low = cleaned.lower()
+    if low.endswith("_files.txt"):
+        base = cleaned[:-10].strip(" ._")
+    elif low.endswith(".txt"):
+        base = cleaned[:-4].strip(" ._")
+    else:
+        base = cleaned
+
+    if not base or base.upper() in _WIN_RESERVED_BASENAMES:
+        return fallback
+    return f"{base}_files.txt"
+
+
+def resolve_export_initial_dir(
+    current_directory: str | None,
+    exported_paths: list[str],
+    *,
+    last_export_dir: str | None = None,
+    is_virtual_library: bool = False,
+) -> str:
+    """Choose a sensible starting folder for the native Save As dialog."""
+    if (
+        not is_virtual_library
+        and isinstance(current_directory, str)
+        and current_directory
+        and not current_directory.startswith("virtual_library://")
+        and os.path.isdir(current_directory)
+    ):
+        return os.path.normpath(current_directory)
+
+    if last_export_dir and os.path.isdir(last_export_dir):
+        return os.path.normpath(last_export_dir)
+
+    for path in exported_paths or ():
+        parent = os.path.dirname(path)
+        if parent and os.path.isdir(parent):
+            return os.path.normpath(parent)
+
+    home = os.path.expanduser("~")
+    docs = os.path.join(home, "Documents")
+    return docs if os.path.isdir(docs) else home
+
+
+def collect_export_file_paths(
+    selected_thumbnails,
+    video_files,
+    *,
+    fallback_paths=None,
+    virtual_library_paths=None,
+) -> tuple[list[str], str]:
+    """Collect deduplicated file paths in deterministic view order.
+
+    Uses ``video_files`` metadata to skip folders without extra ``os.stat()``
+    calls on large views, falling back to ``os.path.isdir()`` only when needed.
+    """
+    view_meta: dict[str, tuple[int, bool, str]] = {}
+    for idx, item in enumerate(video_files or ()):
+        if not isinstance(item, dict):
+            continue
+        raw_p = item.get("path")
+        if not raw_p:
+            continue
+        norm_p = os.path.normpath(str(raw_p))
+        key = os.path.normcase(norm_p)
+        if key not in view_meta:
+            view_meta[key] = (idx, bool(item.get("is_folder")), norm_p)
+
+    if virtual_library_paths is not None:
+        result = []
+        seen = set()
+        for raw_p in virtual_library_paths:
+            if not raw_p:
+                continue
+            norm_p = os.path.normpath(str(raw_p))
+            key = os.path.normcase(norm_p)
+            if key in seen:
+                continue
+            meta = view_meta.get(key)
+            if meta is not None:
+                if meta[1]:
+                    continue
+                norm_p = meta[2]
+            elif os.path.isdir(norm_p):
+                continue
+            seen.add(key)
+            result.append(norm_p)
+        return result, "virtual_library"
+
+    raw_selected = list(selected_thumbnails or ())
+    if raw_selected:
+        candidates = []
+        for sel_pos, item in enumerate(raw_selected):
+            raw_p = item[0] if isinstance(item, (list, tuple)) and item else item
+            if not isinstance(raw_p, str) or not raw_p:
+                continue
+            norm_p = os.path.normpath(raw_p)
+            key = os.path.normcase(norm_p)
+            meta = view_meta.get(key)
+            if meta is not None:
+                if meta[1]:
+                    continue
+                sort_key = (0, meta[0], sel_pos)
+                norm_p = meta[2]
+            else:
+                if os.path.isdir(norm_p):
+                    continue
+                sort_key = (1, sel_pos, sel_pos)
+            candidates.append((sort_key, key, norm_p))
+
+        candidates.sort(key=lambda entry: entry[0])
+        result = []
+        seen = set()
+        for _sort_key, key, norm_p in candidates:
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(norm_p)
+        return result, "selected"
+
+    result = []
+    seen = set()
+    for item in video_files or ():
+        if not isinstance(item, dict) or item.get("is_folder"):
+            continue
+        raw_p = item.get("path")
+        if not raw_p:
+            continue
+        norm_p = os.path.normpath(str(raw_p))
+        key = os.path.normcase(norm_p)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(norm_p)
+
+    if not result and fallback_paths:
+        for raw_p in fallback_paths:
+            if not raw_p:
+                continue
+            norm_p = os.path.normpath(str(raw_p))
+            key = os.path.normcase(norm_p)
+            if key in seen or os.path.isdir(norm_p):
+                continue
+            seen.add(key)
+            result.append(norm_p)
+
+    return result, "all_in_view"
+
+
+def write_file_list_txt(dest_path: str, paths: list[str]) -> None:
+    """Atomically write normalized paths as UTF-8 (no BOM) with ``\\n`` endings."""
+    abs_dest = os.path.abspath(dest_path)
+    dest_dir = os.path.dirname(abs_dest)
+    payload = "\n".join(os.path.normpath(p) for p in paths) + "\n"
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=dest_dir,
+            prefix=".vibe_export_",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(payload)
+        os.replace(tmp_path, abs_dest)
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 class VtpLegacyDragMixin:
@@ -800,7 +996,8 @@ class VtpLegacyDragMixin:
             p = item[0] if isinstance(item, tuple) and item else item
             if p:
                 paths.append(os.path.normpath(p))
-        if len(paths) > 1 and primary in paths:
+        primary_key = os.path.normcase(primary)
+        if len(paths) > 1 and any(os.path.normcase(p) == primary_key for p in paths):
             return paths
         return [primary]
 
@@ -1295,4 +1492,94 @@ class VtpLegacyDragMixin:
         label = tk.Label(self.drag_icon, text=label_text,
                          bg="lightgray", fg="black", padx=5, pady=2)
         label.pack()
+
+    def export_file_list(self, virtual_library_name: str | None = None) -> None:
+        """Export selected (or all in-view / Virtual Library) file paths to a .txt file."""
+        from tkinter import filedialog, messagebox
+
+        if virtual_library_name:
+            from virtual_folders import load_virtual_folders
+
+            vl_data = load_virtual_folders()
+            vl_paths = vl_data.get("virtual_folders", {}).get(virtual_library_name, [])
+            paths, scope = collect_export_file_paths(
+                None,
+                getattr(self, "video_files", None),
+                virtual_library_paths=vl_paths,
+            )
+        else:
+            fallback_paths = None
+            mv = getattr(self, "multi_viewer", None)
+            if mv is not None:
+                try:
+                    if mv.winfo_exists():
+                        fallback_paths = getattr(mv, "_current_video_paths", None)
+                except Exception:
+                    fallback_paths = None
+            paths, scope = collect_export_file_paths(
+                getattr(self, "selected_thumbnails", None),
+                getattr(self, "video_files", None),
+                fallback_paths=fallback_paths,
+            )
+
+        if not paths:
+            self._clipboard_status_flash("No files to export.")
+            return
+
+        cd = getattr(self, "current_directory", None)
+        if virtual_library_name:
+            raw_name = virtual_library_name
+            is_vl = True
+        elif isinstance(cd, str) and cd.startswith("virtual_library://"):
+            raw_name = cd.split("://", 1)[1].strip()
+            is_vl = True
+        elif isinstance(cd, str) and cd and os.path.isdir(cd):
+            norm_cd = os.path.normpath(cd)
+            raw_name = os.path.basename(norm_cd) or norm_cd.rstrip(":\\/")
+            is_vl = False
+        else:
+            raw_name = None
+            is_vl = True
+
+        default_name = sanitize_export_filename(raw_name)
+        initial_dir = resolve_export_initial_dir(
+            cd,
+            paths,
+            last_export_dir=getattr(self, "_last_file_list_export_dir", None),
+            is_virtual_library=is_vl,
+        )
+
+        save_path = filedialog.asksaveasfilename(
+            parent=self,
+            title="Export File List",
+            initialdir=initial_dir,
+            initialfile=default_name,
+            defaultextension=".txt",
+            filetypes=[("Text files", "*.txt"), ("All files", "*.*")],
+        )
+        if not save_path:
+            return
+
+        try:
+            write_file_list_txt(save_path, paths)
+        except Exception as exc:
+            logging.exception("[Export] Failed to write file list to %s", save_path)
+            messagebox.showerror(
+                "Export File List",
+                f"Could not save file list:\n{exc}",
+                parent=self,
+            )
+            return
+
+        self._last_file_list_export_dir = os.path.dirname(os.path.abspath(save_path))
+        n = len(paths)
+        noun = "path" if n == 1 else "paths"
+        dest_name = os.path.basename(save_path)
+        if scope == "selected":
+            msg = f"Exported {n} selected {noun} to {dest_name}"
+        elif scope == "virtual_library":
+            msg = f"Exported {n} {noun} from '{virtual_library_name}' to {dest_name}"
+        else:
+            msg = f"Exported {n} {noun} (all in view) to {dest_name}"
+        self._clipboard_status_flash(msg)
 

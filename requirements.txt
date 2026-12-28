@@ -1,6 +1,8 @@
 
 # core dependencies
 Pillow==10.4.0
+# AVIF decode/view for Pillow 10.x (native AVIF wheels start at Pillow 11.3).
+pillow-avif-plugin==1.5.4
 psd-tools==1.17.4
 opencv-python==4.8.1.78
 numpy==1.26.4

@@ -68,6 +68,22 @@ def _log_player_timing(label: str, start_time: float) -> None:
     logging.info("[VideoPlayer TIMING] %s: %.3fs", label, time.perf_counter() - start_time)
 
 
+def _spawn_daemon_thread(target, *, name: str) -> None:
+    """
+    Start a dedicated daemon thread via ``tk_font_gc_fix.spawn_daemon``.
+
+    Why: Keeps ``threading.Thread.start()`` off the Tk main thread (avoiding bootstrap GC
+    deadlocks against Tcl) while still giving potentially blocking/long-lived VLC work its
+    own daemon thread so shared ``UiSpawn`` workers are never starved.
+    """
+    try:
+        from tk_font_gc_fix import spawn_daemon as _ui_spawn_daemon
+
+        _ui_spawn_daemon(target, name=name)
+    except Exception:
+        threading.Thread(target=target, name=name, daemon=True).start()
+
+
 def _vlc_stop_in_background(player) -> threading.Event:
     """
     Start ``player.stop()`` on a daemon thread. Never call this on the UI thread
@@ -87,7 +103,7 @@ def _vlc_stop_in_background(player) -> threading.Event:
         finally:
             done.set()
 
-    threading.Thread(target=_run, name="vlc-stop", daemon=True).start()
+    _spawn_daemon_thread(_run, name="vlc-stop")
     return done
 
 
@@ -122,11 +138,7 @@ def _vlc_release_chain_in_background(player, instance=None) -> threading.Event:
                 except Exception as exc:
                     logging.info("[Cleanup][VLC] orphan instance.release() failed: %s", exc)
 
-            threading.Thread(
-                target=_release_only_instance,
-                name="vlc-release-chain",
-                daemon=True,
-            ).start()
+            _spawn_daemon_thread(_release_only_instance, name="vlc-release-chain")
         return hwnd_safe
 
     def _run() -> None:
@@ -186,7 +198,7 @@ def _vlc_release_chain_in_background(player, instance=None) -> threading.Event:
         except Exception as exc:
             logging.info("[Cleanup][VLC] background release chain failed: %s", exc)
 
-    threading.Thread(target=_run, name="vlc-release-chain", daemon=True).start()
+    _spawn_daemon_thread(_run, name="vlc-release-chain")
     return hwnd_safe
 
 
@@ -217,7 +229,7 @@ def _vlc_release_player_in_background(
         except Exception as exc:
             logging.info("[Cleanup][VLC] retired release failed: %s", exc)
 
-    threading.Thread(target=_run, name="vlc-release-retired", daemon=True).start()
+    _spawn_daemon_thread(_run, name="vlc-release-retired")
     return done
 
 
@@ -242,7 +254,7 @@ class _VlcAsyncStop:
         self._worker_finished = False
 
     def start(self) -> None:
-        """Spawn the background stop/media-release thread (dedicated daemon, never UiSpawn)."""
+        """Spawn the background stop/media-release work on its own dedicated daemon thread."""
         player = self.player
 
         def _run() -> None:
@@ -281,7 +293,7 @@ class _VlcAsyncStop:
                     except Exception as exc:
                         logging.info("[Cleanup][VLC] retired instance.release() failed: %s", exc)
 
-        threading.Thread(target=_run, name="vlc-stop", daemon=True).start()
+        _spawn_daemon_thread(_run, name="vlc-stop")
 
     def retire(self, release_instance=None) -> threading.Event:
         """Mark this player retired so it is released once background stop finishes (or now if done)."""
@@ -3025,7 +3037,7 @@ class VideoPlayer:
                 fg_color=self.surface_high,
                 hover_color=self.surface_high,
             )
-            threading.Thread(target=self.monitor_video, daemon=True).start()  # Start monitoring in a new thread
+            _spawn_daemon_thread(self.monitor_video, name="vlc-repeat-monitor")
         else:
             self.repeat_button.configure(
                 text="",
@@ -5154,7 +5166,7 @@ class VideoPlayer:
         self._schedule_decode_placeholder_checks()
 
         if self.subtitles_enabled:
-            threading.Thread(target=self._load_and_apply_subtitles, daemon=True).start()
+            _spawn_daemon_thread(self._load_and_apply_subtitles, name="vlc-subtitles")
 
         _log_vlc_timing("play_video total immediate", play_start)
 
@@ -5954,7 +5966,7 @@ class VideoPlayer:
                     inst.release()
                 except Exception:
                     pass
-            threading.Thread(target=_orphan_instance, name="vlc-orphan-instance", daemon=True).start()
+            _spawn_daemon_thread(_orphan_instance, name="vlc-orphan-instance")
             self.instance = None
 
         self.video_window = None

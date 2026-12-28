@@ -14,6 +14,13 @@ from typing import Callable, Optional
 from PIL import Image
 
 from spandrel_config import resolve_model_path, supports_image
+from spandrel_post_process import (
+    apply_post_process,
+    apply_post_sharpen,
+    clamp_sharpen,
+    post_process_from_mapping,
+    post_process_is_active,
+)
 
 _engine: Optional["ImageUpscalerEngine"] = None
 
@@ -456,6 +463,8 @@ def upscale_image_file(
     unload_after: bool = False,
     jpeg_quality: int = 92,
     png_compress: int = 3,
+    sharpen: int = 0,
+    post_process: dict | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
     should_stop: Callable[[], bool] | None = None,
 ) -> dict:
@@ -584,6 +593,23 @@ def upscale_image_file(
                     progress_cb(0.88, f"Fitting to {want:g}×…")
                 out = out.resize((target_w, target_h), Image.Resampling.LANCZOS)
                 achieved = float(want)
+
+        pp = post_process_from_mapping(
+            {"post_process": post_process, "sharpen": sharpen}
+            if post_process is not None
+            else {"sharpen": sharpen}
+        )
+        if post_process_is_active(pp):
+            if should_stop and should_stop():
+                return {
+                    "ok": False,
+                    "output_path": None,
+                    "error": "aborted",
+                    "message": "Canceled.",
+                }
+            if progress_cb:
+                progress_cb(0.89, "Post-processing…")
+            out = apply_post_process(out, pp)
 
         if should_stop and should_stop():
             return {

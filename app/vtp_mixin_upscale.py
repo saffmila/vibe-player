@@ -329,6 +329,13 @@ class VtpUpscaleMixin:
             session_custom = float(getattr(self, "spandrel_custom_scale", 3) or 3)
         except (TypeError, ValueError):
             session_custom = 3.0
+        from spandrel_post_process import (
+            legacy_sharpen_value,
+            post_process_from_controller,
+        )
+
+        session_post_process = post_process_from_controller(self)
+        session_sharpen = legacy_sharpen_value(session_post_process)
         options = preset_to_options(
             preset,
             output_dir=out_dir,
@@ -338,6 +345,8 @@ class VtpUpscaleMixin:
                 getattr(self, "spandrel_scale_mode", "Model") or "Model"
             ),
             session_custom_scale=session_custom,
+            session_sharpen=session_sharpen,
+            session_post_process=session_post_process,
         )
         if not options.get("models_dir"):
             options["models_dir"] = models_dir

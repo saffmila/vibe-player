@@ -220,6 +220,116 @@ class Database:
         self.table.upsert(data, keys=['file_path'])
         self._invalidate_cache(file_path_normalized)
 
+    def update_file_metadata_bulk(self, updates: list[dict]) -> int:
+        """Persist width/height/duration for many files in a single SQLite transaction.
+
+        Avoids N autocommit fsyncs during Dimensions sorting and background probing.
+        """
+        if not updates:
+            return 0
+
+        deduped: dict[str, dict] = {}
+        for item in updates:
+            if not isinstance(item, dict):
+                continue
+            raw_path = item.get("path") or item.get("file_path")
+            if not raw_path or not isinstance(raw_path, str):
+                continue
+            try:
+                norm = self.normalize_path(raw_path)
+            except Exception:
+                continue
+
+            fields: dict = {}
+            w = item.get("width")
+            h = item.get("height")
+            try:
+                if w is not None and h is not None and int(w) > 0 and int(h) > 0:
+                    fields["width"] = int(w)
+                    fields["height"] = int(h)
+            except (TypeError, ValueError):
+                pass
+
+            dur = item.get("duration")
+            try:
+                if dur is not None and float(dur) > 0:
+                    fields["duration"] = float(dur)
+            except (TypeError, ValueError):
+                pass
+
+            if not fields:
+                continue
+
+            entry = deduped.setdefault(norm, {"raw_path": raw_path})
+            entry.update(fields)
+
+        if not deduped:
+            return 0
+
+        norms = list(deduped.keys())
+        existing: set[str] = set()
+        chunk_size = 500
+        try:
+            self.db.begin()
+            try:
+                for start in range(0, len(norms), chunk_size):
+                    chunk = norms[start:start + chunk_size]
+                    params = {f"p{i}": p for i, p in enumerate(chunk)}
+                    placeholders = ", ".join(f":p{i}" for i in range(len(chunk)))
+                    rows = self.db.query(
+                        f"SELECT file_path FROM files WHERE file_path IN ({placeholders})",
+                        **params,
+                    )
+                    for row in rows:
+                        rp = row.get("file_path")
+                        if rp:
+                            existing.add(rp)
+
+                for norm, data in deduped.items():
+                    if norm in existing:
+                        set_parts = []
+                        params = {"file_path": norm}
+                        for col in ("width", "height", "duration"):
+                            if col in data:
+                                set_parts.append(f"{col} = :{col}")
+                                params[col] = data[col]
+                        if set_parts:
+                            self.db.query(
+                                f"UPDATE files SET {', '.join(set_parts)} WHERE file_path = :file_path",
+                                **params,
+                            )
+                    else:
+                        filename_norm = os.path.basename(data["raw_path"]).strip().lower()
+                        self.db.query(
+                            "INSERT INTO files "
+                            "(filename, file_path, width, height, duration, keywords, rating, is_cached) "
+                            "VALUES (:filename, :file_path, :width, :height, :duration, '', 0, 0)",
+                            filename=filename_norm,
+                            file_path=norm,
+                            width=data.get("width", 0),
+                            height=data.get("height", 0),
+                            duration=data.get("duration"),
+                        )
+
+                self.db.commit()
+            except Exception:
+                self.db.rollback()
+                raise
+        except Exception as e:
+            logging.error(f"Bulk metadata update failed: {e}")
+            return 0
+
+        for norm, data in deduped.items():
+            cached = self._entry_cache.get(norm)
+            if isinstance(cached, dict):
+                for col in ("width", "height", "duration"):
+                    if col in data:
+                        cached[col] = data[col]
+            else:
+                self._entry_cache.pop(norm, None)
+
+        return len(deduped)
+
     def get_single_thumbnail(self, video_path):
         if not video_path:
             return None

@@ -32,6 +32,14 @@ from spandrel_favorites import (
     remove_preset,
     upsert_preset,
 )
+from spandrel_post_process import (
+    format_post_process_bits,
+    legacy_sharpen_value,
+    post_process_equal,
+    post_process_from_controller,
+    post_process_from_mapping,
+)
+from spandrel_post_process_ui import PostProcessPanel
 
 _PRESET_SEP = "────────"
 
@@ -39,7 +47,7 @@ _STATUS_BG = ("gray86", "#1e1e1e")
 _UI_BTN_H = 28
 _DIALOG_W = PROMO_STRIP_DIALOG_W
 # Fallback before first tight `_fit_and_center` pass (status + preset/scale/format).
-_DIALOG_H = 520
+_DIALOG_H = 620
 _TILE_CAP_LABELS = ("Auto", "256", "512", "768", "1024")
 _TILE_CAP_VALUES = {256, 512, 768, 1024}
 _FACTOR_LABELS = ("Model", "2×", "4×", "Custom")
@@ -190,6 +198,8 @@ class FastUpscaleDialog(ctk.CTkToplevel):
         self._save_menu = None
         self._summary_flash_token = 0
         self._manage_win = None
+        self._syncing_post_process = False
+        self._post_process_panel = None
 
         self.geometry(f"{_DIALOG_W}x{_DIALOG_H}")
         self.minsize(_DIALOG_W, 500)
@@ -324,6 +334,7 @@ class FastUpscaleDialog(ctk.CTkToplevel):
         self._webp_quality = jpeg_q
         self._png_compress = png_c
         self.compress_var = ctk.IntVar(value=jpeg_q)
+        self._post_process = post_process_from_controller(controller)
         self.status_var = ctk.StringVar(value="Checking…")
 
         attach_promo_strip(
@@ -544,6 +555,14 @@ class FastUpscaleDialog(ctk.CTkToplevel):
             anchor="w",
         )
         self._compress_value.pack(side="left", padx=(6, 0))
+
+        self._post_process_panel = PostProcessPanel(
+            body,
+            initial=self._post_process,
+            on_change=self._on_post_process_change,
+            compact=False,
+        )
+        self._post_process_panel.pack(fill="x", pady=(10, 0))
 
         self._job_summary_var = ctk.StringVar(value="")
         summary_row = ctk.CTkFrame(body, fg_color="transparent")
@@ -777,6 +796,47 @@ class FastUpscaleDialog(ctk.CTkToplevel):
         except Exception:
             pass
 
+    def _revert_withdraw_after_windows_set_titlebar_color(self) -> None:
+        # CTk redraws the Windows titlebar by withdrawing the window, calling
+        # update(), then restoring the state saved before that redraw. The
+        # nested update can run _reveal() while this dialog is still hidden,
+        # so the saved state is "withdrawn". Restoring it would close the
+        # window the user just opened. After _reveal(), keep it visible.
+        if self._shown:
+            saved = getattr(self, "_state_before_windows_set_titlebar_color", None)
+            if saved not in ("normal", "iconic", "zoomed"):
+                self._state_before_windows_set_titlebar_color = "normal"
+            self._withdraw_called_after_windows_set_titlebar_color = False
+        super()._revert_withdraw_after_windows_set_titlebar_color()
+        if self._shown:
+            self._keep_visible()
+
+    def _keep_visible(self) -> None:
+        """Re-show the dialog if a titlebar redraw left it withdrawn."""
+        if not self._shown:
+            return
+        try:
+            if not self.winfo_exists():
+                return
+        except Exception:
+            return
+        try:
+            if str(self.state()) == "withdrawn":
+                self.deiconify()
+            self.attributes("-alpha", 1.0)
+            self.lift()
+        except Exception:
+            pass
+        preview = self._preview_win
+        if preview is None:
+            return
+        try:
+            if preview.winfo_exists() and str(preview.state()) == "withdrawn":
+                preview.deiconify()
+                preview.lift()
+        except Exception:
+            pass
+
     def _reveal(self) -> None:
         if self._shown:
             return
@@ -809,6 +869,8 @@ class FastUpscaleDialog(ctk.CTkToplevel):
                 pass
         self.after_idle(lambda: sync_promo_strip(self))
         self.after(80, lambda: sync_promo_strip(self))
+        self.after(30, self._keep_visible)
+        self.after(120, self._keep_visible)
         self.after(200, self._sync_preview_from_pref)
 
     def _fit_and_center(self) -> None:
@@ -920,11 +982,12 @@ class FastUpscaleDialog(ctk.CTkToplevel):
             if stem and not stem.startswith("("):
                 model_bit = stem
         if model_bit:
-            var.set(
-                f"{model_bit}  ·  {scale_txt}  ·  {fmt_txt}  ·  {tile_txt}  ·  {folder}"
-            )
+            parts = [model_bit, scale_txt, fmt_txt]
         else:
-            var.set(f"{scale_txt}  ·  {fmt_txt}  ·  {tile_txt}  ·  {folder}")
+            parts = [scale_txt, fmt_txt]
+        parts.extend(format_post_process_bits(self._current_post_process()))
+        parts.extend([tile_txt, folder])
+        var.set("  ·  ".join(parts))
 
     def _rebuild_preset_menu(self, *, prefer_name: str | None = None) -> None:
         labels = [_PRESET_CURRENT]
@@ -975,7 +1038,7 @@ class FastUpscaleDialog(ctk.CTkToplevel):
         current = (self._model_a or "").strip()
         if not current or self._find_model_key(str(preset.get("model") or "")) != current:
             return False
-        # Built-ins ignore scale — changing Output scale must not drop the preset.
+        # Built-ins ignore scale and post-process — changing them must not drop the preset.
         if not is_builtin_preset(preset):
             mode = self.factor_var.get() or "Model"
             if mode != str(preset.get("scale_mode") or "Model"):
@@ -988,6 +1051,11 @@ class FastUpscaleDialog(ctk.CTkToplevel):
                     return False
                 if abs(cur - want) > 1e-6:
                     return False
+            if not post_process_equal(
+                self._current_post_process(),
+                post_process_from_mapping(preset),
+            ):
+                return False
         fmt = _FORMAT_TO_EXT.get(self.format_var.get(), "png")
         if fmt != str(preset.get("output_format") or "png"):
             return False
@@ -1050,7 +1118,7 @@ class FastUpscaleDialog(ctk.CTkToplevel):
         return None
 
     def _assign_preset_fields(self, preset: dict) -> None:
-        # Built-ins are model recipes only — keep the session Output scale.
+        # Built-ins are model recipes only — keep the session Output scale & post-process.
         if not is_builtin_preset(preset):
             mode = str(preset.get("scale_mode") or "Model").strip()
             if mode not in _FACTOR_LABELS:
@@ -1062,6 +1130,9 @@ class FastUpscaleDialog(ctk.CTkToplevel):
                 custom = 3.0
             self.custom_scale_var.set(f"{custom:g}")
             self._on_factor_change(apply_filter=False)
+            self._set_post_process(
+                post_process_from_mapping(preset), sync_preview=True
+            )
         fmt = str(preset.get("output_format") or "jpg").strip().lower()
         if fmt == "jpeg":
             fmt = "jpg"
@@ -1472,8 +1543,14 @@ class FastUpscaleDialog(ctk.CTkToplevel):
             get_job=self._preview_job,
             on_close=_on_close,
             on_preview_timing=self._on_preview_timing,
+            post_process=self._current_post_process(),
+            on_post_process_change=self._on_preview_post_process_change,
         )
         self._preview_win.lift()
+        # Preview creation pumps the event loop, which can finish a titlebar
+        # redraw that still wants this dialog withdrawn.
+        self.after(20, self._keep_visible)
+        self.after(80, self._keep_visible)
 
     def _close_preview_window(self) -> None:
         win = self._preview_win
@@ -1608,6 +1685,12 @@ class FastUpscaleDialog(ctk.CTkToplevel):
         ):
             try:
                 w.configure(state=state)
+            except Exception:
+                pass
+        panel = getattr(self, "_post_process_panel", None)
+        if panel is not None:
+            try:
+                panel.set_interactive(enabled)
             except Exception:
                 pass
         try:
@@ -2097,6 +2180,52 @@ class FastUpscaleDialog(ctk.CTkToplevel):
             except Exception:
                 pass
 
+    def _current_post_process(self) -> dict:
+        panel = getattr(self, "_post_process_panel", None)
+        if panel is not None:
+            try:
+                return panel.get_settings()
+            except Exception:
+                pass
+        return dict(getattr(self, "_post_process", None) or {})
+
+    def _set_post_process(self, settings: dict, *, sync_preview: bool = True) -> None:
+        from spandrel_post_process import normalize_post_process
+
+        pp = normalize_post_process(settings)
+        self._post_process = pp
+        self._syncing_post_process = True
+        try:
+            panel = getattr(self, "_post_process_panel", None)
+            if panel is not None:
+                panel.set_settings(pp)
+        finally:
+            self._syncing_post_process = False
+        if sync_preview:
+            self._sync_preview_post_process()
+
+    def _sync_preview_post_process(self) -> None:
+        win = self._preview_win
+        if win is None:
+            return
+        try:
+            if win.winfo_exists():
+                win.set_post_process(self._current_post_process())
+        except Exception:
+            pass
+
+    def _on_post_process_change(self, settings: dict) -> None:
+        if self._syncing_post_process:
+            return
+        self._post_process = dict(settings or {})
+        self._sync_preview_post_process()
+        if hasattr(self, "preset_var"):
+            self._sync_preset_choice()
+
+    def _on_preview_post_process_change(self, settings: dict) -> None:
+        self._set_post_process(settings, sync_preview=False)
+        self._sync_preset_choice()
+
     def _on_compress_slide(self, _value=None) -> None:
         fmt = self.format_var.get() or "JPEG"
         try:
@@ -2234,6 +2363,18 @@ class FastUpscaleDialog(ctk.CTkToplevel):
                 "spandrel_png_compress",
                 max(0, min(9, int(self._png_compress))),
             )
+            pp = self._current_post_process()
+            setattr(self.controller, "spandrel_post_process", dict(pp))
+            setattr(
+                self.controller,
+                "spandrel_sharpen_enabled",
+                bool(pp.get("enabled")),
+            )
+            setattr(
+                self.controller,
+                "spandrel_sharpen_amount",
+                max(0, min(100, int(round(float(pp.get("sharpen_strength") or 35))))),
+            )
             setattr(self.controller, "spandrel_model_meta", dict(self._model_meta))
             setattr(self.controller, "spandrel_favorite_presets", list(self._favorites))
             setattr(
@@ -2292,9 +2433,9 @@ class FastUpscaleDialog(ctk.CTkToplevel):
             )
             return
         default_name = os.path.splitext(os.path.basename(model_key.replace("\\", "/")))[0]
-        prompt = "Preset name (model, scale, format):"
+        prompt = "Preset name (model, scale, format, post-process):"
         if (self._model_b or "").strip():
-            prompt = "Preset name (saves model A, plus scale and format):"
+            prompt = "Preset name (saves model A, plus scale, format, post-process):"
         name = simpledialog.askstring(
             "Favorite preset",
             prompt,
@@ -2337,6 +2478,8 @@ class FastUpscaleDialog(ctk.CTkToplevel):
             "scale_mode": mode,
             "custom_scale": custom,
             "output_format": fmt,
+            "sharpen": legacy_sharpen_value(self._current_post_process()),
+            "post_process": self._current_post_process(),
         }
         self._favorites = upsert_preset(self._favorites, preset)
         self._persist_favorites()
@@ -2706,6 +2849,8 @@ class FastUpscaleDialog(ctk.CTkToplevel):
                 ),
             ),
             "png_compress": max(0, min(9, int(self._png_compress))),
+            "sharpen": legacy_sharpen_value(self._current_post_process()),
+            "post_process": self._current_post_process(),
             "unload_after": True,
         }
 

@@ -672,6 +672,12 @@ def _run_superfast_image(media_path: str) -> None:
 
     os.chdir(APP_DIR)
     _prepare_lightweight_env()
+    try:
+        from tk_font_gc_fix import install as _install_tk_font_gc
+
+        _install_tk_font_gc()
+    except Exception:
+        logging.debug("tk_font_gc_fix install (superfast image) failed", exc_info=True)
     prefs = _load_fast_media_prefs()
     use_pyglet = bool(prefs.get("image_viewer_use_pyglet", False))
     try:
@@ -682,6 +688,12 @@ def _run_superfast_image(media_path: str) -> None:
     except Exception:
         logging.debug("dark messagebox install (superfast image) failed", exc_info=True)
     root = _FastImageRoot()
+    try:
+        from tk_font_gc_fix import install as _install_tk_font_gc
+
+        _install_tk_font_gc(root)
+    except Exception:
+        pass
     name = os.path.basename(media_path)
     viewer = create_image_viewer(root, media_path, name, use_pyglet)
     root._viewer = viewer
@@ -701,6 +713,12 @@ def _run_superfast_video(media_path: str) -> None:
     # --- SUPERFAST VIDEO: VLC player + minimal CTk; no database / grid / VideoThumbnailPlayer ---
     os.chdir(APP_DIR)
     _prepare_lightweight_env()
+    try:
+        from tk_font_gc_fix import install as _install_tk_font_gc
+
+        _install_tk_font_gc()
+    except Exception:
+        logging.debug("tk_font_gc_fix install (superfast video) failed", exc_info=True)
     import customtkinter as ctk
     from playlist import PlaylistManager
     from video_operations import VideoPlayer
@@ -714,6 +732,12 @@ def _run_superfast_video(media_path: str) -> None:
     except Exception:
         logging.debug("dark messagebox install (superfast video) failed", exc_info=True)
     root = ctk.CTk()
+    try:
+        from tk_font_gc_fix import install as _install_tk_font_gc
+
+        _install_tk_font_gc(root)
+    except Exception:
+        pass
     root.default_directory = _runtime_base_dir()
     root.withdraw()
     stub = _FastVideoController(root, prefs)

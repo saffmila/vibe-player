@@ -325,6 +325,13 @@ def spandrel_options_from_controller(controller: Any | None) -> dict[str, Any]:
         png_compress = max(0, min(9, int(_get("spandrel_png_compress", 3) or 3)))
     except (TypeError, ValueError):
         png_compress = 3
+    from spandrel_post_process import (
+        legacy_sharpen_value,
+        post_process_from_controller,
+    )
+
+    post_process = post_process_from_controller(controller)
+    sharpen = legacy_sharpen_value(post_process)
 
     scale_mode = str(_get("spandrel_scale_mode", "Model") or "Model").strip() or "Model"
     return {
@@ -342,6 +349,8 @@ def spandrel_options_from_controller(controller: Any | None) -> dict[str, Any]:
         "output_format": out_fmt,
         "jpeg_quality": jpeg_quality,
         "png_compress": png_compress,
+        "sharpen": sharpen,
+        "post_process": post_process,
         "unload_after": True,
     }
 
@@ -379,6 +388,10 @@ def format_spandrel_summary(
             "webp": "WebP",
         }.get(fmt, fmt.upper() or "JPEG")
         parts.append(fmt_label)
+    from spandrel_post_process import format_post_process_bits, post_process_from_mapping
+
+    for bit in format_post_process_bits(post_process_from_mapping(opts)):
+        parts.append(bit[:1].upper() + bit[1:] if bit else bit)
     gpu = str(opts.get("cuda_device") or "0").strip() or "0"
     parts.append(f"GPU {gpu}")
     return " · ".join(parts)

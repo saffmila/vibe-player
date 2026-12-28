@@ -25,6 +25,10 @@ def _progress(pct: float, msg: str) -> None:
 
 def run_job(job: dict[str, Any]) -> dict[str, Any]:
     from spandrel_pipeline import upscale_image_file
+    from spandrel_post_process import (
+        legacy_sharpen_value,
+        post_process_from_mapping,
+    )
 
     input_path = str(job.get("input_path") or "")
     output_path = str(job.get("output_path") or "")
@@ -53,6 +57,8 @@ def run_job(job: dict[str, Any]) -> dict[str, Any]:
         )
     except (TypeError, ValueError):
         png_compress = 3
+    post_process = post_process_from_mapping(job)
+    sharpen = legacy_sharpen_value(post_process)
     return upscale_image_file(
         input_path,
         output_path,
@@ -66,6 +72,8 @@ def run_job(job: dict[str, Any]) -> dict[str, Any]:
         unload_after=bool(job.get("unload_after", True)),
         jpeg_quality=jpeg_quality,
         png_compress=png_compress,
+        sharpen=sharpen,
+        post_process=post_process,
         progress_cb=_progress,
         should_stop=None,
     )

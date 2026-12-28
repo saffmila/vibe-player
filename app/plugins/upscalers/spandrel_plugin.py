@@ -19,6 +19,7 @@ from spandrel_config import (
     supports_image,
     weights_status,
 )
+from spandrel_post_process import default_post_process
 from spandrel_worker_host import get_spandrel_worker_host
 
 
@@ -54,6 +55,8 @@ class SpandrelUpscalePlugin(UpscaleBackend):
             "output_format": "jpg",
             "jpeg_quality": 92,
             "png_compress": 3,
+            "sharpen": 0,
+            "post_process": default_post_process(),
             "unload_after": True,
         }
 
@@ -157,6 +160,17 @@ class SpandrelUpscalePlugin(UpscaleBackend):
             )
         except (TypeError, ValueError):
             png_compress = 3
+        from spandrel_post_process import (
+            legacy_sharpen_value,
+            post_process_from_mapping,
+        )
+
+        incoming = options or {}
+        if "post_process" in incoming or "sharpen" in incoming:
+            post_process = post_process_from_mapping(incoming)
+        else:
+            post_process = post_process_from_mapping(opts)
+        sharpen = legacy_sharpen_value(post_process)
         job = {
             "input_path": input_path,
             "output_path": output_path,
@@ -170,6 +184,8 @@ class SpandrelUpscalePlugin(UpscaleBackend):
             "unload_after": bool(opts.get("unload_after", True)),
             "jpeg_quality": max(1, min(100, jpeg_quality)),
             "png_compress": max(0, min(9, png_compress)),
+            "sharpen": sharpen,
+            "post_process": post_process,
         }
         return get_spandrel_worker_host().run_job(
             job,

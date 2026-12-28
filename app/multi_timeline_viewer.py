@@ -46,7 +46,8 @@ class MultiTimelineViewer(ctk.CTkFrame):
         self._current_video_paths = []
         self._selected_paths     = set()
         self._anchor_path        = None
-        self._strip_frames       = {}      # path → tk.Frame
+        self._strip_frames       = {}      # path -> tk.Frame
+        self._strip_entries      = {}      # norm_path -> strip metadata/widgets
         self._thumb_canvases     = []      # shared horizontal scroll
         self._syncing            = False
         self._v_visible          = False
@@ -272,7 +273,7 @@ class MultiTimelineViewer(ctk.CTkFrame):
         if show_overlay:
             self._show_zoom_overlay_temporarily()
         if self._current_video_paths:
-            self.load_videos(self._current_video_paths)
+            self.load_videos(self._current_video_paths, preserve_selection=True)
         self.after(120, self._update_hscroll_visibility)
 
     def _apply_zoom_step(self, direction):
@@ -294,24 +295,52 @@ class MultiTimelineViewer(ctk.CTkFrame):
     #  LOAD / RENDER                                                       #
     # ------------------------------------------------------------------ #
 
-    def load_videos(self, video_paths, num_thumbs=8):
-        """Smaže aktuální obsah a načte nové stripy."""
-        # Auto-fit: pokud uživatel nezoomoval, přizpůsob šířku thumbu panelu
+    @staticmethod
+    def _norm_path(path: str | None) -> str:
+        if not path:
+            return ""
+        return os.path.normcase(os.path.normpath(str(path)))
+
+    def _is_path_selected(self, video_path: str) -> bool:
+        key = self._norm_path(video_path)
+        if not key:
+            return False
+        return any(self._norm_path(p) == key for p in self._selected_paths)
+
+    def load_videos(self, video_paths, num_thumbs=8, preserve_selection=False):
+        """Clear current content and load new video strips."""
+        # Auto-fit: if the user has not zoomed manually, fit thumb width to panel.
         if not self._user_zoomed:
             avail_w = self._v_canvas.winfo_width()
             if avail_w <= 1:
-                # Canvas ještě nemá reálnou šířku – počkej na první layout a zkus znovu
-                self.after(30, lambda: self.load_videos(video_paths, num_thumbs))
+                # Canvas has no real width yet; wait for first layout and retry.
+                self.after(
+                    30,
+                    lambda: self.load_videos(
+                        video_paths, num_thumbs, preserve_selection=preserve_selection
+                    ),
+                )
                 return
             new_w = max(60, (avail_w - 20) // num_thumbs)
             self.thumb_w = new_w
             self.thumb_h = new_w * 56 // 100
             self._update_zoom_overlay()
 
-        self._current_video_paths = list(video_paths)
-        self._selected_paths.clear()
-        self._anchor_path = None
+        new_paths = list(video_paths)
+        if preserve_selection:
+            allowed = {self._norm_path(p) for p in new_paths}
+            self._selected_paths = {
+                p for p in self._selected_paths if self._norm_path(p) in allowed
+            }
+            if self._anchor_path and self._norm_path(self._anchor_path) not in allowed:
+                self._anchor_path = None
+        else:
+            self._selected_paths.clear()
+            self._anchor_path = None
+
+        self._current_video_paths = new_paths
         self._strip_frames.clear()
+        self._strip_entries.clear()
         self._thumb_canvases.clear()
 
         for w in self._inner.winfo_children():
@@ -326,7 +355,7 @@ class MultiTimelineViewer(ctk.CTkFrame):
 
         threading.Thread(
             target=self._render_strips_thread,
-            args=(video_paths, num_thumbs, load_id),
+            args=(new_paths, num_thumbs, load_id),
             daemon=True
         ).start()
 
@@ -338,10 +367,20 @@ class MultiTimelineViewer(ctk.CTkFrame):
                 continue
             thumb_paths = self.timeline_manager.get_timeline_thumbnails(path, num_thumbs)
             if thumb_paths and self._current_load_id == load_id:
-                self.after(0, self._add_strip_to_gui, path, thumb_paths)
+                self.after(0, self._add_strip_to_gui, path, thumb_paths, load_id)
 
-    def _add_strip_to_gui(self, video_path, thumb_paths):
-        is_sel = video_path in self._selected_paths
+    def _add_strip_to_gui(self, video_path, thumb_paths, load_id=None):
+        if load_id is not None and load_id != self._current_load_id:
+            return
+        if not self.winfo_exists():
+            return
+        norm_key = self._norm_path(video_path)
+        if not any(self._norm_path(p) == norm_key for p in self._current_video_paths):
+            return
+
+        is_sel = self._is_path_selected(video_path)
+        path_ref = [video_path]
+        entry_widgets = []
 
         strip_frame = tk.Frame(
             self._inner,
@@ -352,7 +391,7 @@ class MultiTimelineViewer(ctk.CTkFrame):
         strip_frame.pack(fill="x", padx=5, pady=(4, 0))
         self._strip_frames[video_path] = strip_frame
 
-        # Horizontální canvas – napojený na sdílený scrollbar
+        # Horizontal canvas connected to shared scrollbar.
         thumb_canvas = tk.Canvas(
             strip_frame,
             height=self.thumb_h + 8,
@@ -376,17 +415,18 @@ class MultiTimelineViewer(ctk.CTkFrame):
             if not tp or not os.path.exists(tp):
                 continue
             try:
-                img = Image.open(tp)
-                img.thumbnail((self.thumb_w, self.thumb_h))
-                photo = ImageTk.PhotoImage(img)
+                with Image.open(tp) as img:
+                    img.load()
+                    img.thumbnail((self.thumb_w, self.thumb_h))
+                    photo = ImageTk.PhotoImage(img)
                 self.image_references.append(photo)
                 lbl = tk.Label(inner_row, image=photo, bg=self.BG_STRIP, bd=0)
                 lbl.pack(side="left", padx=2)
-                self._bind_events(lbl, video_path)
+                self._bind_events(lbl, path_ref, entry_widgets)
             except Exception as e:
                 logging.error(f"MultiTimelineViewer: error loading {tp}: {e}")
 
-        # Volitelný textový popisek pod stripy
+        name_lbl = None
         if self.show_timeline_texts:
             font_size = max(8, self.thumb_w // 10)
             name_lbl = tk.Label(
@@ -398,9 +438,9 @@ class MultiTimelineViewer(ctk.CTkFrame):
                 bg=self.BG_STRIP,
             )
             name_lbl.pack(fill="x", padx=6, pady=(0, 3))
-            self._bind_events(name_lbl, video_path)
+            self._bind_events(name_lbl, path_ref, entry_widgets)
 
-        # Sync scroll pozice s existujícími canvasy
+        # Sync scroll position with existing canvases.
         if len(self._thumb_canvases) > 1:
             ref = self._thumb_canvases[0]
             if ref.winfo_exists():
@@ -409,7 +449,15 @@ class MultiTimelineViewer(ctk.CTkFrame):
                 )
 
         for w in (strip_frame, thumb_canvas, inner_row):
-            self._bind_events(w, video_path)
+            self._bind_events(w, path_ref, entry_widgets)
+
+        self._strip_entries[norm_key] = {
+            "frame": strip_frame,
+            "canvas": thumb_canvas,
+            "path_ref": path_ref,
+            "widgets": entry_widgets,
+            "name_label": name_lbl,
+        }
 
         self.after(120, self._update_vscroll_visibility)
         self.after(120, self._update_hscroll_visibility)
@@ -418,14 +466,20 @@ class MultiTimelineViewer(ctk.CTkFrame):
     #  EVENT BINDING                                                       #
     # ------------------------------------------------------------------ #
 
-    def _bind_events(self, widget, video_path):
-        widget.bind("<Button-1>",        lambda e, p=video_path: self._on_strip_click(e, p))
-        widget.bind("<Double-Button-1>", lambda e, p=video_path: self._on_strip_double_click(p))
+    def _bind_events(self, widget, path_ref, entry_widgets=None):
+        if isinstance(path_ref, str):
+            path_ref = [path_ref]
+        widget.file_path = path_ref[0]
+        if entry_widgets is not None:
+            entry_widgets.append(widget)
+        widget.bind("<Button-1>",        lambda e, ref=path_ref: self._on_strip_click(e, ref[0]))
+        widget.bind("<Double-Button-1>", lambda e, ref=path_ref: self._on_strip_double_click(ref[0]))
+        widget.bind("<Button-3>",        lambda e, ref=path_ref: self._on_strip_right_click(e, ref[0]))
         widget.bind("<Shift-MouseWheel>", self._on_resize_scroll)
         widget.bind("<MouseWheel>",       self._on_vscroll)
         widget.bind("<Button-4>",         self._on_vscroll)
         widget.bind("<Button-5>",         self._on_vscroll)
-        widget.bind("<Enter>", lambda e, p=video_path: self._on_hover_enter(e, p))
+        widget.bind("<Enter>", lambda e, ref=path_ref: self._on_hover_enter(e, ref[0]))
         widget.bind("<Leave>", lambda e: self._on_hover_leave())
 
     # ------------------------------------------------------------------ #
@@ -469,56 +523,91 @@ class MultiTimelineViewer(ctk.CTkFrame):
     # ------------------------------------------------------------------ #
 
     def _update_all_borders(self):
-        """Překreslí selection border na všech stripech podle _selected_paths."""
+        """Redraw selection borders on all strips according to _selected_paths."""
+        selected_norm = {self._norm_path(p) for p in self._selected_paths}
         for path, frame in self._strip_frames.items():
             if frame.winfo_exists():
-                color = self.SEL_COLOR if path in self._selected_paths else self.BORDER_COLOR
+                color = self.SEL_COLOR if self._norm_path(path) in selected_norm else self.BORDER_COLOR
                 frame.configure(highlightbackground=color)
 
     def _sync_to_controller(self):
-        """Synchronizuje vybraná videa do controller.selected_thumbnails."""
+        """Replace controller.selected_thumbnails with the active strip selection."""
         if not self.controller:
             return
-        # Seřadíme dle pořadí zobrazení (current_video_paths)
-        ordered = [p for p in self._current_video_paths if p in self._selected_paths]
+        selected_norm = {self._norm_path(p) for p in self._selected_paths}
+        ordered = [p for p in self._current_video_paths if self._norm_path(p) in selected_norm]
+
+        vf_by_norm = {}
+        for i, vf in enumerate(getattr(self.controller, "video_files", None) or ()):
+            vp = vf.get("path") if isinstance(vf, dict) else None
+            if vp:
+                vf_by_norm.setdefault(self._norm_path(vp), (i, vp))
+
+        thumb_labels = getattr(self.controller, "thumbnail_labels", None) or {}
+        lookup_label = getattr(self.controller, "_thumbnail_label_info_for_path", None)
+
         new_sel = []
         for path in ordered:
-            norm = os.path.normpath(path)
-            for i, vf in enumerate(self.controller.video_files):
-                if os.path.normpath(vf["path"]) == norm:
-                    lbl = self.controller.thumbnail_labels.get(path)
-                    if lbl:
-                        new_sel.append((path, lbl, i))
-                    break
+            hit = vf_by_norm.get(self._norm_path(path))
+            if hit is not None:
+                idx, canonical_path = hit
+                lbl = lookup_label(canonical_path, idx) if callable(lookup_label) else (
+                    thumb_labels.get(canonical_path) or thumb_labels.get(path)
+                )
+                if lbl is None:
+                    # Offscreen virtual-grid item still needs a valid 3-tuple for batch actions.
+                    lbl = {"index": idx, "canvas": None, "label": None}
+                new_sel.append((canonical_path, lbl, idx))
+            elif os.path.exists(path):
+                new_sel.append((path, {"index": None, "canvas": None, "label": None}, None))
+
+        self.controller.selected_thumbnails = new_sel
         if new_sel:
-            self.controller.selected_thumbnails = new_sel
             last_path = new_sel[-1][0]
             self.controller.selected_file_path = last_path
             self.controller.selected_thumbnail_index = new_sel[-1][2]
-            self.controller.update_thumbnail_selection()
+        else:
+            last_path = None
+            self.controller.selected_file_path = None
+            self.controller.selected_thumbnail_index = None
+
+        self.controller.update_thumbnail_selection()
+        if getattr(self.controller, "_vg_active", False) and hasattr(
+            self.controller, "_vg_reapply_selection"
+        ):
+            self.controller._vg_reapply_selection()
+
+        if last_path:
+            try:
+                if hasattr(self.controller, "update_panel_info"):
+                    self.controller.update_panel_info(last_path)
+                if hasattr(self.controller, "notify_caption_selection"):
+                    self.controller.notify_caption_selection(last_path)
+            except Exception:
+                pass
 
     def _on_strip_click(self, event, video_path):
         shift = bool(event.state & 0x0001)
         ctrl  = bool(event.state & 0x0004)
+        norm_clicked = self._norm_path(video_path)
+        norm_list = [self._norm_path(p) for p in self._current_video_paths]
 
-        if shift and self._anchor_path and self._anchor_path in self._current_video_paths:
-            # Shift+klik → range select od kotvy po aktuální
-            i1 = self._current_video_paths.index(self._anchor_path)
-            i2 = self._current_video_paths.index(video_path) \
-                 if video_path in self._current_video_paths else i1
+        if shift and self._anchor_path and self._norm_path(self._anchor_path) in norm_list:
+            i1 = norm_list.index(self._norm_path(self._anchor_path))
+            i2 = norm_list.index(norm_clicked) if norm_clicked in norm_list else i1
             start, end = sorted([i1, i2])
             self._selected_paths = set(self._current_video_paths[start:end + 1])
 
         elif ctrl:
-            # Ctrl+klik → toggle
-            if video_path in self._selected_paths:
-                self._selected_paths.discard(video_path)
+            existing = [p for p in self._selected_paths if self._norm_path(p) == norm_clicked]
+            if existing:
+                for p in existing:
+                    self._selected_paths.discard(p)
             else:
                 self._selected_paths.add(video_path)
                 self._anchor_path = video_path
 
         else:
-            # Prostý klik → single select
             self._selected_paths = {video_path}
             self._anchor_path = video_path
 
@@ -526,10 +615,120 @@ class MultiTimelineViewer(ctk.CTkFrame):
         self._sync_to_controller()
 
     def _on_strip_double_click(self, video_path):
-        # Double-click vždy přehraje to konkrétní video
         self._selected_paths = {video_path}
         self._anchor_path = video_path
         self._update_all_borders()
+        self._sync_to_controller()
         if not self.controller:
             return
         self.controller.open_video_player(video_path, os.path.basename(video_path))
+
+    def _on_strip_right_click(self, event, video_path):
+        """Show thumbnail browser context menu scoped strictly to strip selection."""
+        self._on_hover_leave()
+        if not video_path:
+            return "break"
+        if not os.path.exists(video_path):
+            self.remove_videos([video_path])
+            return "break"
+
+        if not self._is_path_selected(video_path):
+            self._selected_paths = {video_path}
+            self._anchor_path = video_path
+            self._update_all_borders()
+
+        self._sync_to_controller()
+
+        if not self.controller or not hasattr(self.controller, "show_thumbnail_context_menu"):
+            return "break"
+
+        target_path = video_path
+        norm_clicked = self._norm_path(video_path)
+        for item in getattr(self.controller, "selected_thumbnails", None) or ():
+            p = item[0] if isinstance(item, (list, tuple)) and item else item
+            if p and self._norm_path(p) == norm_clicked:
+                target_path = p
+                break
+
+        self.controller.show_thumbnail_context_menu(event, target_path)
+        return "break"
+
+    def update_video_path(self, old_path: str, new_path: str) -> bool:
+        """Update strip metadata and widget bindings after a file rename."""
+        old_key = self._norm_path(old_path)
+        if not old_key or old_key not in self._strip_entries:
+            return False
+
+        entry = self._strip_entries.pop(old_key)
+        new_key = self._norm_path(new_path)
+
+        self._current_video_paths = [
+            new_path if self._norm_path(p) == old_key else p
+            for p in self._current_video_paths
+        ]
+        self._selected_paths = {
+            new_path if self._norm_path(p) == old_key else p
+            for p in self._selected_paths
+        }
+        if self._anchor_path and self._norm_path(self._anchor_path) == old_key:
+            self._anchor_path = new_path
+
+        entry["path_ref"][0] = new_path
+        for widget in entry["widgets"]:
+            if widget and widget.winfo_exists():
+                widget.file_path = new_path
+
+        name_lbl = entry.get("name_label")
+        if name_lbl is not None and name_lbl.winfo_exists():
+            name_lbl.configure(text=os.path.basename(new_path))
+
+        self._strip_entries[new_key] = entry
+        for k in [k for k in self._strip_frames if self._norm_path(k) == old_key]:
+            self._strip_frames.pop(k, None)
+        self._strip_frames[new_path] = entry["frame"]
+        return True
+
+    def remove_videos(self, paths) -> int:
+        """Remove deleted strips in place and restore single preview if empty."""
+        dead = {self._norm_path(p) for p in (paths or ()) if p}
+        if not dead:
+            return 0
+
+        self._current_video_paths = [
+            p for p in self._current_video_paths if self._norm_path(p) not in dead
+        ]
+        self._selected_paths = {
+            p for p in self._selected_paths if self._norm_path(p) not in dead
+        }
+        if self._anchor_path and self._norm_path(self._anchor_path) in dead:
+            self._anchor_path = None
+
+        removed = 0
+        for key in list(self._strip_entries.keys()):
+            if key not in dead:
+                continue
+            entry = self._strip_entries.pop(key)
+            frame = entry.get("frame")
+            if frame is not None and frame.winfo_exists():
+                frame.destroy()
+            removed += 1
+
+        for k in [k for k in self._strip_frames if self._norm_path(k) in dead]:
+            self._strip_frames.pop(k, None)
+
+        self._thumb_canvases = [
+            c for c in self._thumb_canvases if c is not None and c.winfo_exists()
+        ]
+        self._refresh_vscroll_region()
+        self.after_idle(self._update_vscroll_visibility)
+        self.after_idle(self._update_hscroll_visibility)
+
+        if (
+            not self._current_video_paths
+            and self.controller
+            and hasattr(self.controller, "_show_single_preview")
+            and self.winfo_ismapped()
+        ):
+            self.controller._show_single_preview()
+
+        return removed

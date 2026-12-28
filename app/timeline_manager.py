@@ -95,15 +95,17 @@ class TimelineManager:
 
 
 
-    def get_or_generate_thumb_path(self, video_path, timestamp, duration=None):
+    def get_or_generate_thumb_path(self, video_path, timestamp, duration=None, *, cancel_event=None):
         """
         Generates and saves a thumbnail if it doesn't exist.
-        This version correctly handles FFmpeg failures and directory structure.
+        Supports cooperative cancellation via ``cancel_event``.
         """
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+
         if isinstance(video_path, tuple):
             video_path = video_path[0]
-            
-        # --- PART 1: BUILDING THE CORRECT PATH (this is okay) ---
+
         video_dir_full = os.path.dirname(video_path)
         drive, path_tail = os.path.splitdrive(video_dir_full)
         drive_letter_clean = drive.replace(':', '')
@@ -117,9 +119,12 @@ class TimelineManager:
         cache_key = f"{os.path.basename(video_path)}_{int(timestamp)}s_{self.thumbnail_size[0]}x{self.thumbnail_size[1]}.{self.thumbnail_format}"
         cache_path = os.path.join(cache_dir_path, cache_key)
 
-        # Nejdřív zkontrolujeme cache - makedirs voláme jen pokud musíme generovat nový náhled
+        # Check cache before creating directories or launching FFmpeg/OpenCV.
         if os.path.exists(cache_path):
             return cache_path
+
+        if cancel_event is not None and cancel_event.is_set():
+            return None
 
         os.makedirs(cache_dir_path, exist_ok=True)
         if os.path.splitext(video_path)[1].lower() in _OPENCV_FRAGILE_VIDEO_EXTS:
@@ -128,6 +133,7 @@ class TimelineManager:
                 self.thumbnail_size,
                 thumbnail_time=timestamp,
                 duration=duration,
+                cancel_event=cancel_event,
             )
         else:
             frame = captureFrameOpenCV(
@@ -137,49 +143,55 @@ class TimelineManager:
                 duration=duration,
             )
 
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+
         if frame is None:
             logging.warning(
                 "Timeline thumbnail capture failed for %s at %ss. Not creating a cache file.",
                 video_path,
                 timestamp,
             )
-            return None # <-- Important: we return None, nothing is saved
+            return None
 
-        # IF FFMPEG SUCCEEDS, WE PROCESS AND SAVE THE IMAGE
         try:
             image = Image.fromarray(frame)
             image = ImageOps.fit(image, self.thumbnail_size, Image.LANCZOS)
-            
+
             save_format = "JPEG" if self.thumbnail_format.lower() == "jpg" else self.thumbnail_format.upper()
-            
-            
-            image.save(cache_path, format=save_format, quality=85) # Quality added for JPG
-            # logging.info(f"Successfully created thumbnail at {cache_path}")
+
+            image.save(cache_path, format=save_format, quality=85)
             return cache_path
-            
+
         except Exception as e:
             logging.error(f"Failed to process and save the frame from FFMPEG. Reason: {e}", exc_info=True)
             return None
 
 
-    def get_timeline_thumbnails(self, video_path, num_thumbs=5):
+    def iter_timeline_thumbnails(self, video_path, num_thumbs=5, *, cancel_event=None):
         """
-        Calculates timestamps and generates thumbnail paths for a given video.
+        Yield ``(index, thumb_path, timestamp)`` progressively as each frame completes.
+
+        Why: Streaming avoids hiding all completed frames behind a slow final seek, and
+        checking ``cancel_event`` between frames lets UI video switches abort promptly.
         """
+        if cancel_event is not None and cancel_event.is_set():
+            return
+
         if isinstance(video_path, tuple):
             video_path = video_path[0]
 
         if not video_path:
             logging.warning("[TimelineManager] get_timeline_thumbnails: video_path is None, skipping.")
-            return []
+            return
 
         if not os.path.exists(video_path):
             logging.error(f"[TimelineManager] Video file not found at path: {video_path}")
-            return []
+            return
 
-        # Používáme self.get_video_duration() místo přímého volání mediainfo
-        # - to zajistí čtení z DB cache a vyhne se pomalému skenování souboru
         duration = self.get_video_duration(video_path)
+        if cancel_event is not None and cancel_event.is_set():
+            return
         try:
             duration = float(duration)
         except (TypeError, ValueError):
@@ -187,22 +199,40 @@ class TimelineManager:
         logging.info(f"==> get_timeline_thumbnails: Calculated duration = {duration} for {os.path.basename(video_path)}")
         if duration <= 0:
             logging.warning(f"[TimelineManager] Invalid video duration for {video_path}: {duration}")
-            return []
+            return
 
         if num_thumbs <= 1:
             timestamps = [0.0]
         else:
             timestamps = [(i * duration) / (num_thumbs - 1) for i in range(num_thumbs)]
-            timestamps[-1] = min(timestamps[-1], duration - 0.1 if duration > 0.1 else duration)
+            # Keep the final sample inside real video packets; 0.1s before EOF regularly
+            # overshoots the last decodable frame on WMV/ASF and triggers slow fallback seeks.
+            tail_margin = min(2.0, duration * 0.05) if duration > 0.2 else (0.1 if duration > 0.1 else 0.0)
+            timestamps[-1] = max(0.0, min(timestamps[-1], duration - tail_margin))
 
-        thumb_paths = []
-        for ts in timestamps:
+        for idx, ts in enumerate(timestamps):
+            if cancel_event is not None and cancel_event.is_set():
+                return
             try:
-                thumb_path = self.get_or_generate_thumb_path(video_path, ts, duration=duration)
-            except Exception as e:
+                thumb_path = self.get_or_generate_thumb_path(
+                    video_path, ts, duration=duration, cancel_event=cancel_event
+                )
+            except Exception:
                 logging.error(f"[TimelineManager] Failed to generate thumbnail at {ts:.2f}s for video {video_path}", exc_info=True)
                 thumb_path = None
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            yield idx, thumb_path, ts
 
-            thumb_paths.append((thumb_path, ts))
-        return thumb_paths
+
+    def get_timeline_thumbnails(self, video_path, num_thumbs=5, *, cancel_event=None):
+        """
+        Calculates timestamps and generates thumbnail paths for a given video.
+        """
+        return [
+            (thumb_path, ts)
+            for _, thumb_path, ts in self.iter_timeline_thumbnails(
+                video_path, num_thumbs=num_thumbs, cancel_event=cancel_event
+            )
+        ]
 

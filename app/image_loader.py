@@ -4,6 +4,9 @@ Load user media images as PIL Images.
 Standard formats go through Pillow; PSD/PSB are composited via psd-tools
 into a flat RGB/RGBA preview suitable for viewing and thumbnails.
 
+AVIF is decoded through Pillow 11.3+ native support, or ``pillow-avif-plugin``
+on the pinned Pillow 10.x stack.
+
 Affinity documents (``.af``, ``.afphoto``, ``.afdesign``, ``.afpub``) are
 proprietary; we extract the largest embedded PNG preview (same approach as
 Explorer/Quick Look thumbnails) — no layer support.
@@ -29,7 +32,43 @@ AFFINITY_FORMATS = (".af", ".afphoto", ".afdesign", ".afpub")
 # Real frame timelines. MPO / multi-resolution JPEG also report ``is_animated``
 # with ``n_frames > 1``, but the extra "frames" are just smaller previews
 # (DJI 8K + 960×540) — playing them looks like flicker + HUD size jumps.
-_ANIMATION_FORMATS = frozenset({"GIF", "WEBP", "PNG"})
+_ANIMATION_FORMATS = frozenset({"GIF", "WEBP", "PNG", "AVIF"})
+
+_AVIF_READY = False
+
+
+def ensure_avif_support() -> bool:
+    """Register an AVIF decoder with Pillow if one is available.
+
+    Pillow 11.3+ wheels decode AVIF natively. Older pins use
+    ``pillow-avif-plugin``, which must be imported before ``Image.open``.
+    """
+    global _AVIF_READY
+    if _AVIF_READY:
+        return True
+    try:
+        Image.init()
+    except Exception:
+        pass
+    if "AVIF" in Image.OPEN or Image.registered_extensions().get(".avif"):
+        _AVIF_READY = True
+        return True
+    try:
+        import pillow_avif  # noqa: F401  — registers AvifImagePlugin
+    except Exception as exc:
+        logging.debug("AVIF plugin not available: %s", exc)
+        return False
+    try:
+        Image.init()
+    except Exception:
+        pass
+    _AVIF_READY = bool("AVIF" in Image.OPEN or Image.registered_extensions().get(".avif"))
+    if not _AVIF_READY:
+        logging.warning("AVIF decoder import succeeded but Pillow did not register AVIF.")
+    return _AVIF_READY
+
+
+ensure_avif_support()
 
 _AFFINITY_MAGIC = b"\x00\xffKA"
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
@@ -85,7 +124,7 @@ def load_pil_image(path: str) -> Image.Image:
     Always detach from the filesystem handle after load — leaving Image.open()
     open locks the path on Windows and freezes shutil.move / deletes.
 
-    Animated GIF/WebP: returns the first frame only (thumbnails / static preview).
+    Animated GIF/WebP/AVIF: returns the first frame only (thumbnails / static preview).
     Use ``load_pil_frames`` when the viewer should play the animation.
     """
     if is_psd_path(path):
@@ -101,7 +140,7 @@ def load_pil_frames(path: str) -> tuple[list[Image.Image], list[int]]:
     """Load display frames for the image viewer.
 
     Returns ``(frames, durations_ms)``. Static images (PSD/Affinity) yield one
-    frame and duration ``0`` (caller should not animate). Animated GIF/WebP/PNG
+    frame and duration ``0`` (caller should not animate). Animated GIF/WebP/PNG/AVIF
     yield every frame; durations are clamped to a usable playback range.
 
     Multi-picture containers such as MPO (common for DJI JPEGs) report multiple

@@ -1156,14 +1156,32 @@ def captureFrameOpenCV(video_path, thumbnail_size, thumbnail_time=10, crop_to_fi
 
 
 
-def captureFrameFFmpeg(video_path, thumbnail_size, thumbnail_time=10, crop_to_fit=True, duration=None):
+def captureFrameFFmpeg(
+    video_path,
+    thumbnail_size,
+    thumbnail_time=10,
+    crop_to_fit=True,
+    duration=None,
+    *,
+    cancel_event=None,
+    timeout_s=12.0,
+):
     """
-    Optimized: "Optimistic" approach. 
-    Added Windows startupinfo to reduce subprocess spawning overhead.
+    Capture a single video frame via FFmpeg with optional cancellation and timeout.
+
+    Why: Uses fast input seeking first; for ``.wmv``/``.asf`` files where input seek
+    near EOF or broken ASF indices can return empty output, falls back to a bounded
+    local hybrid seek rather than linearly decoding multi-minute files from 0:00.
     """
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+
     FULLRES_SIZE = (99999, 99999)
     _low = video_path.lower()
     _seek_sensitive = _low.endswith((".wmv", ".asf"))
+
+    def _is_canceled() -> bool:
+        return cancel_event is not None and cancel_event.is_set()
 
     def _stderr_text(data) -> str:
         if data is None:
@@ -1172,7 +1190,9 @@ def captureFrameFFmpeg(video_path, thumbnail_size, thumbnail_time=10, crop_to_fi
             return data.decode("utf-8", "replace").strip()
         return str(data).strip()
 
-    def _run_ffmpeg(t_time, seek_before_input: bool):
+    def _run_ffmpeg(t_time, seek_mode: str = "input", local_offset: float = 0.0):
+        if _is_canceled():
+            return None, ""
         head = [
             get_ffmpeg_path(),
             '-err_detect', 'ignore_err',
@@ -1180,8 +1200,15 @@ def captureFrameFFmpeg(video_path, thumbnail_size, thumbnail_time=10, crop_to_fi
             '-analyzeduration', '5000000',
             '-probesize', '5M',
         ]
-        if seek_before_input:
+        if seek_mode == "input":
             cmd = head + ['-ss', str(t_time), '-i', video_path, '-frames:v', '1']
+        elif seek_mode == "hybrid":
+            cmd = head + [
+                '-ss', str(t_time),
+                '-i', video_path,
+                '-ss', str(local_offset),
+                '-frames:v', '1',
+            ]
         else:
             cmd = head + ['-i', video_path, '-ss', str(t_time), '-frames:v', '1']
 
@@ -1194,28 +1221,104 @@ def captureFrameFFmpeg(video_path, thumbnail_size, thumbnail_time=10, crop_to_fi
             cmd.extend(['-vf', vf])
 
         cmd.extend(['-f', 'image2pipe', '-vcodec', 'png', '-an', '-loglevel', 'warning', 'pipe:1'])
-        
-        # --- Speed up on Windows (saves milliseconds at process start) ---
-        startupinfo = None
+
+        startupinfo_local = None
         if os.name == 'nt':
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            
+            startupinfo_local = subprocess.STARTUPINFO()
+            startupinfo_local.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+
+        proc = None
         try:
-            # Added startupinfo to subprocess call
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, startupinfo=startupinfo)
-            return proc.stdout, _stderr_text(proc.stderr)
-        except subprocess.CalledProcessError as e:
-            return None, _stderr_text(e.stderr)
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                startupinfo=startupinfo_local,
+            )
+            deadline = (
+                time.monotonic() + max(0.5, float(timeout_s))
+                if timeout_s is not None
+                else None
+            )
+            while True:
+                if _is_canceled():
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        proc.communicate(timeout=2.0)
+                    except Exception:
+                        pass
+                    return None, ""
+
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        try:
+                            proc.communicate(timeout=2.0)
+                        except Exception:
+                            pass
+                        return None, f"FFmpeg timed out after {float(timeout_s):.1f}s"
+                    slice_timeout = min(0.15, remaining) if cancel_event is not None else remaining
+                else:
+                    slice_timeout = 0.15 if cancel_event is not None else None
+
+                try:
+                    out, err = proc.communicate(timeout=slice_timeout)
+                    if proc.returncode == 0:
+                        return out, _stderr_text(err)
+                    return None, _stderr_text(err)
+                except subprocess.TimeoutExpired:
+                    continue
         except Exception as e:
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.communicate(timeout=2.0)
+                except Exception:
+                    pass
             return None, str(e)
 
     def _try_time(t_time) -> tuple[bytes | None, str]:
+        if _is_canceled():
+            return None, ""
         last_stderr = ""
-        for seek_first in (True, False):
-            if not seek_first and not _seek_sensitive:
-                break
-            stdout_data, stderr_data = _run_ffmpeg(t_time, seek_before_input=seek_first)
+        stdout_data, stderr_data = _run_ffmpeg(t_time, seek_mode="input")
+        if stdout_data:
+            return stdout_data, ""
+        if stderr_data:
+            last_stderr = stderr_data
+        if not _seek_sensitive or _is_canceled():
+            return None, last_stderr
+
+        try:
+            t_val = float(t_time)
+        except (TypeError, ValueError):
+            t_val = 0.0
+
+        # Avoid linear output-seek from 0:00 across multi-minute WMV/ASF files:
+        # short clips (<=15s) can safely output-seek, longer timestamps use a local
+        # 8s hybrid seek and then a nearby input-seek fallback for EOF overshoot.
+        if t_val <= 15.0:
+            attempts = [(t_val, "output", 0.0)]
+        else:
+            pre = max(0.0, t_val - 8.0)
+            attempts = [
+                (pre, "hybrid", t_val - pre),
+                (max(0.0, t_val - 5.0), "input", 0.0),
+            ]
+
+        for seek_t, mode, local_off in attempts:
+            if _is_canceled():
+                return None, ""
+            stdout_data, stderr_data = _run_ffmpeg(
+                seek_t, seek_mode=mode, local_offset=local_off
+            )
             if stdout_data:
                 return stdout_data, ""
             if stderr_data:
@@ -1223,7 +1326,7 @@ def captureFrameFFmpeg(video_path, thumbnail_size, thumbnail_time=10, crop_to_fi
         return None, last_stderr
 
     def _log_capture_failure(t_time, stderr_text):
-        if not stderr_text:
+        if not stderr_text or _is_canceled():
             return
         logging.info(
             "[FFMPEG] Thumbnail capture failed for %s at %.3fs: %s",
@@ -1234,8 +1337,9 @@ def captureFrameFFmpeg(video_path, thumbnail_size, thumbnail_time=10, crop_to_fi
 
     def _decode_png(stdout_data: bytes):
         import numpy as np  # lazy import — only paid when FFmpeg capture method is used
-        image = Image.open(BytesIO(stdout_data)).convert('RGB')
-        return np.array(image)
+        with Image.open(BytesIO(stdout_data)) as raw_im:
+            image = raw_im.convert('RGB')
+            return np.array(image)
 
     # 1. Optimistic attempt
     stdout_data, stderr_text = _try_time(thumbnail_time)
@@ -1251,18 +1355,24 @@ def captureFrameFFmpeg(video_path, thumbnail_size, thumbnail_time=10, crop_to_fi
                 e,
             )
 
+    if _is_canceled():
+        return None
+
     # 2. Fallback
     if duration is None:
         duration = get_video_duration_mediainfo(video_path)
-    
+
+    if _is_canceled():
+        return None
+
     safe_time = sanitize_thumbnail_time(thumbnail_time, duration)
-    
+
     if safe_time == thumbnail_time:
         _log_capture_failure(thumbnail_time, stderr_text)
-        return None 
+        return None
 
     stdout_data, fallback_stderr = _try_time(safe_time)
-    
+
     if stdout_data:
         try:
             return _decode_png(stdout_data)

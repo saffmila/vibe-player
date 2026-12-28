@@ -720,6 +720,24 @@ class VtpPreferencesMixin:
                     )
                 except (TypeError, ValueError):
                     self.spandrel_png_compress = 3
+                from spandrel_post_process import post_process_from_settings
+
+                self.spandrel_post_process = post_process_from_settings(settings)
+                self.spandrel_sharpen_enabled = bool(
+                    self.spandrel_post_process.get("enabled")
+                )
+                try:
+                    amount = int(
+                        round(
+                            float(
+                                self.spandrel_post_process.get("sharpen_strength")
+                                or 35
+                            )
+                        )
+                    )
+                    self.spandrel_sharpen_amount = max(0, min(100, amount))
+                except (TypeError, ValueError):
+                    self.spandrel_sharpen_amount = 35
                 raw_meta = settings.get("spandrel_model_meta") or {}
                 if isinstance(raw_meta, dict):
                     cleaned = {}

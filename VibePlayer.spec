@@ -78,6 +78,15 @@ for _pkg in _AI_RUNTIME_PACKAGES:
 if _INCLUDE_LOCAL_MODELS and _MODELS_DIR.is_dir():
     _datas.append(("app/models", "models"))
 
+# AVIF decoder: native extension + libavif codecs must ship with frozen builds.
+try:
+    _avif_datas, _avif_bins, _avif_hidden = collect_all("pillow_avif")
+    _datas += _avif_datas
+    _ai_binaries += _avif_bins
+    _ai_hiddenimports += _avif_hidden
+except Exception:
+    pass
+
 a = Analysis(
     ['app\\main.py'],
     pathex=[],
@@ -89,6 +98,8 @@ a = Analysis(
     hiddenimports=[
         'PIL._tkinter_finder',
         'psd_tools',
+        'pillow_avif',
+        'pillow_avif.AvifImagePlugin',
         'seedvr2_progress',
         'seedvr2_config',
         'seedvr2_runner_setup',

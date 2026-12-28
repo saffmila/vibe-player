@@ -517,6 +517,11 @@ class TimelineBarWidget(ctk.CTkFrame):
         # ---- THREADING SETUP ----
         self.thumb_queue = queue.Queue()
         self.worker_thread = None
+        self._thumb_gen = 0
+        self._thumb_cancel_event = None
+        self._thumb_in_flight = False
+        self._thumb_active_key = None
+        self._thumb_queue_after_id = None
         
         self.video_path = video_path
         self.markers = []
@@ -3048,110 +3053,167 @@ class TimelineBarWidget(ctk.CTkFrame):
         self._reload_thumbnail_strip(num_thumbs=num_thumbs)
 
 
-    def _reload_thumbnail_strip(self, num_thumbs=None):
-        """Regeneruje vizuální pruh náhledů pro aktuální self.video_path.
+    def cancel_thumbnail_generation(self):
+        """Signal the active timeline thumbnail worker (and any FFmpeg child) to abort. Thread-safe."""
+        ev = getattr(self, "_thumb_cancel_event", None)
+        if ev is not None:
+            ev.set()
 
-        Sdíleno mezi load_thumbnails (grid selekce) a reload_all_markers_and_redraw
-        (otevření/přepnutí videa v přehrávači), aby pruh nezůstal viset na starém videu.
+    def _reload_thumbnail_strip(self, num_thumbs=None):
+        """Regenerate the visual thumbnail strip for ``self.video_path``.
+
+        Cancels any in-flight generation for a different video/count instead of silently
+        dropping selection changes behind a slow worker.
         """
         if num_thumbs is not None:
             self.num_thumbs = num_thumbs
 
-        if self.worker_thread and self.worker_thread.is_alive():
-            logging.info("Thumbnail generation is already in progress.")
+        req_key = (self.video_path, self.num_thumbs)
+        prev_cancel = getattr(self, "_thumb_cancel_event", None)
+        if (
+            getattr(self, "_thumb_in_flight", False)
+            and getattr(self, "_thumb_active_key", None) == req_key
+            and (prev_cancel is None or not prev_cancel.is_set())
+        ):
             return
+
+        if prev_cancel is not None:
+            prev_cancel.set()
+
+        self._thumb_gen = getattr(self, "_thumb_gen", 0) + 1
+        gen = self._thumb_gen
+        cancel_event = threading.Event()
+        self._thumb_cancel_event = cancel_event
+
+        # Drop queued frames from any superseded worker before painting placeholders.
+        while True:
+            try:
+                self.thumb_queue.get_nowait()
+            except queue.Empty:
+                break
 
         self.thumb_images = []
         placeholder_img = Image.new("RGB", (self.THUMB_W, self.THUMB_H), (40, 40, 40))
         d = ImageDraw.Draw(placeholder_img)
         d.text((self.THUMB_W // 3, self.THUMB_H // 3), "...", fill=(150, 150, 150))
         placeholder_photo = ImageTk.PhotoImage(placeholder_img)
-        
+
         for _ in range(self.num_thumbs):
             self.thumb_images.append((placeholder_photo, -1))
-        
+
         self.redraw_timeline()
 
-        self.worker_thread = threading.Thread(
-            target=self._generate_thumbs_worker,
-            args=(self.video_path, self.num_thumbs)
-        )
-        self.worker_thread.daemon = True
-        self.worker_thread.start()
-        
-        
-   
+        if not self.video_path or not os.path.isfile(self.video_path):
+            self._thumb_in_flight = False
+            self._thumb_active_key = None
+            return
 
-    def _generate_thumbs_worker(self, video_path, num_thumbs):
-            logging.info(f"[WorkerThread] Starting thumbnail generation for {video_path}")
-            thumbs_raw = self.timeline_manager.get_timeline_thumbnails(video_path, num_thumbs)
-            
-            for index, (thumb_path, timestamp) in enumerate(thumbs_raw):
+        self._thumb_in_flight = True
+        self._thumb_active_key = req_key
+
+        worker = threading.Thread(
+            target=self._generate_thumbs_worker,
+            args=(self.video_path, self.num_thumbs, gen, cancel_event),
+            name=f"timeline-thumbs-{gen}",
+            daemon=True,
+        )
+        self.worker_thread = worker
+        # Start the dedicated daemon via pre-warmed UiSpawn so the Tk thread never calls Thread.start().
+        try:
+            from tk_font_gc_fix import spawn as _ui_spawn
+
+            _ui_spawn(worker.start)
+        except Exception:
+            worker.start()
+
+    def _generate_thumbs_worker(self, video_path, num_thumbs, gen, cancel_event):
+        logging.info(f"[WorkerThread] Starting thumbnail generation for {video_path}")
+        canceled = False
+        try:
+            if cancel_event.is_set():
+                canceled = True
+                return
+            for index, thumb_path, timestamp in self.timeline_manager.iter_timeline_thumbnails(
+                video_path, num_thumbs, cancel_event=cancel_event
+            ):
+                if cancel_event.is_set():
+                    canceled = True
+                    return
                 try:
                     if not thumb_path or not os.path.exists(thumb_path):
                         raise FileNotFoundError("Thumbnail path is missing.")
-                    
-                    img = Image.open(thumb_path)
-                    # 🔥 TURBO TRIK 2: img.load() donutí Python dekomprimovat JPEG tady v pozadí!
-                    # Zbaví hlavní vlákno zátěže a okno přestane drhnout.
-                    img.load() 
-                    
-                    self.thumb_queue.put(('thumb', index, img, timestamp))
+
+                    with Image.open(thumb_path) as raw_img:
+                        raw_img.load()
+                        img = raw_img.copy()
+
+                    if cancel_event.is_set():
+                        canceled = True
+                        return
+                    self.thumb_queue.put((gen, 'thumb', index, img, timestamp))
                 except Exception as e:
                     logging.warning(f"[WorkerThread] Failed to generate thumb at index {index}. Reason: {e}")
-                    self.thumb_queue.put(('error', index, None, timestamp))
-            
-            logging.info(f"[WorkerThread] Finished thumbnail generation.")
-            self.thumb_queue.put(('done', None, None, None))
-
-
+                    if not cancel_event.is_set():
+                        self.thumb_queue.put((gen, 'error', index, None, timestamp))
+        finally:
+            if canceled or cancel_event.is_set():
+                logging.info(f"[WorkerThread] Canceled thumbnail generation for {video_path}")
+            else:
+                logging.info("[WorkerThread] Finished thumbnail generation.")
+            self.thumb_queue.put((gen, 'done', None, None, None))
 
     def _process_thumb_queue(self):
-            """
-            Processes thumbnails from the background thread queue and updates the UI.
-            Batching multiple updates into a single redraw for better performance.
-            """
-            needs_redraw = False
-            try:
-                # img.load() dekomprimuje JPEG v background threadu -> v main threadu je data už v RAM
-                # ImageTk.PhotoImage() z předem načtených dat je rychlé, takže můžeme
-                # zpracovat víc naráz bez znatelného záškubu.
-                for _ in range(8):
-                    try:
-                        msg = self.thumb_queue.get_nowait()
-                        # Unpack the message from the worker thread
-                        msg_type, index, data, timestamp = msg 
-                        
-                        if msg_type == 'thumb':
-                            # PhotoImage MUST be created in the main thread (here)
-                            photo_image = ImageTk.PhotoImage(data)
-                            if index < len(self.thumb_images):
-                                # Store in our list so redraw_timeline can pick it up
-                                self.thumb_images[index] = (photo_image, timestamp)
-                                needs_redraw = True
-                                
-                        elif msg_type == 'error':
-                            # Create an error placeholder if thumb generation failed
-                            error_img = Image.new("RGB", (self.THUMB_W, self.THUMB_H), (64, 64, 64))
-                            error_photo = ImageTk.PhotoImage(error_img)
-                            if index < len(self.thumb_images):
-                                self.thumb_images[index] = (error_photo, timestamp)
-                                needs_redraw = True
-                                
-                        elif msg_type == 'done':
-                            logging.info("[Timeline] Thumbnail generation worker finished.")
-                            
-                    except queue.Empty:
-                        break # Queue is empty, exit the batch loop
-            except Exception as e:
-                logging.error(f"Error in _process_thumb_queue: {e}")
-            
-            # Překreslíme jen pokud přišel nový thumbnail
-            if needs_redraw:
-                self.redraw_timeline()
+        """
+        Process streamed thumbnails from the background worker and batch UI redraws.
+        Messages from superseded generations are silently discarded.
+        """
+        self._thumb_queue_after_id = None
+        try:
+            if not self.winfo_exists():
+                return
+        except Exception:
+            return
 
-            # Schedule next queue check - 30ms je dostatečně rychlé a 2x méně CPU než 15ms
-            self.after(30, self._process_thumb_queue)
+        needs_redraw = False
+        current_gen = getattr(self, "_thumb_gen", 0)
+        try:
+            for _ in range(8):
+                try:
+                    msg = self.thumb_queue.get_nowait()
+                    gen, msg_type, index, data, timestamp = msg
+                    if gen != current_gen:
+                        continue
+
+                    if msg_type == 'thumb':
+                        photo_image = ImageTk.PhotoImage(data)
+                        if index < len(self.thumb_images):
+                            self.thumb_images[index] = (photo_image, timestamp)
+                            needs_redraw = True
+
+                    elif msg_type == 'error':
+                        error_img = Image.new("RGB", (self.THUMB_W, self.THUMB_H), (64, 64, 64))
+                        error_photo = ImageTk.PhotoImage(error_img)
+                        if index < len(self.thumb_images):
+                            self.thumb_images[index] = (error_photo, timestamp)
+                            needs_redraw = True
+
+                    elif msg_type == 'done':
+                        self._thumb_in_flight = False
+                        logging.info("[Timeline] Thumbnail generation worker finished.")
+
+                except queue.Empty:
+                    break
+        except Exception as e:
+            logging.error(f"Error in _process_thumb_queue: {e}")
+
+        if needs_redraw:
+            self.redraw_timeline()
+
+        try:
+            if self.winfo_exists():
+                self._thumb_queue_after_id = self.after(30, self._process_thumb_queue)
+        except Exception:
+            self._thumb_queue_after_id = None
 
 
     
@@ -4683,7 +4745,7 @@ class TimelineBarWidget(ctk.CTkFrame):
             logging.info(f"[ERROR] Failed to load thumbnail from DB: {e}")
             thumb = None
 
-        if thumb and "timestamp" in thumb:
+        if thumb and thumb.get("timestamp") is not None:
             try:
                 ts = float(thumb["timestamp"])
                 self.markers.append({"type": "thumbnail", "timestamp": ts, "label": "Preview Frame", "color": "#00BFFF"})

@@ -16,7 +16,8 @@ import subprocess
 import threading
 import tkinter as tk
 from tkinter import Menu
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
+from urllib.parse import unquote
 
 import cv2
 from pymediainfo import MediaInfo
@@ -33,6 +34,28 @@ _OPENCV_FRAGILE_VIDEO_EXTS = (
     ".mts",
     ".m2ts",
 )
+
+# libmediainfo keeps process-wide option state; serialize MediaInfo.parse() calls
+# across UI/InfoPanel/background probe threads.
+_mediainfo_lock = threading.Lock()
+_VIDEO_HEADER_CACHE_MAX = 20_000
+_video_header_cache: OrderedDict[str, tuple[int, int, float]] = OrderedDict()
+_video_header_cache_lock = threading.Lock()
+
+
+def _norm_header_cache_key(path: str) -> str:
+    try:
+        return os.path.normcase(os.path.abspath(path))
+    except Exception:
+        return path
+
+
+def _store_video_header_cache(key: str, value: tuple[int, int, float]) -> None:
+    with _video_header_cache_lock:
+        _video_header_cache[key] = value
+        _video_header_cache.move_to_end(key)
+        while len(_video_header_cache) > _VIDEO_HEADER_CACHE_MAX:
+            _video_header_cache.popitem(last=False)
 
 
 class Tooltip:
@@ -530,6 +553,105 @@ def get_video_size(video_path: str) -> tuple[int | None, int | None]:
                 pass
 
 
+def clear_video_header_cache() -> None:
+    """Clear the session video header cache (e.g. on manual folder refresh)."""
+    with _video_header_cache_lock:
+        _video_header_cache.clear()
+
+
+def is_video_header_cached(video_path: str) -> bool:
+    """Return True if ``video_path`` already has a cached header entry (including 0x0)."""
+    if not video_path or not isinstance(video_path, str):
+        return False
+    key = _norm_header_cache_key(video_path)
+    with _video_header_cache_lock:
+        return key in _video_header_cache
+
+
+def get_cached_video_dimensions(video_path: str) -> tuple[int, int] | None:
+    """Pure O(1) memory lookup; returns ``(width, height)`` when cached and > 0, else None."""
+    if not video_path or not isinstance(video_path, str):
+        return None
+    key = _norm_header_cache_key(video_path)
+    with _video_header_cache_lock:
+        entry = _video_header_cache.get(key)
+        if entry is None:
+            return None
+        w, h, _ = entry
+        if w > 0 and h > 0:
+            return w, h
+        return None
+
+
+def probe_video_header_fast(video_path: str) -> tuple[int, int, float]:
+    """Return ``(width, height, duration_s)`` for any video container with caching.
+
+    Uses in-process ``MediaInfo.parse`` first (~3-5 ms) and falls back to
+    ``get_video_size`` (ffprobe/OpenCV) only when MediaInfo yields no dimensions.
+    Negative results ``(0, 0, 0.0)`` are cached for existing files so corrupt or
+    audio-only files are not re-probed repeatedly.
+    """
+    if not video_path or not isinstance(video_path, str):
+        return 0, 0, 0.0
+
+    key = _norm_header_cache_key(video_path)
+    with _video_header_cache_lock:
+        cached = _video_header_cache.get(key)
+        if cached is not None:
+            _video_header_cache.move_to_end(key)
+            return cached
+
+    if not os.path.isfile(video_path):
+        return 0, 0, 0.0
+
+    width = 0
+    height = 0
+    duration = 0.0
+
+    try:
+        with _mediainfo_lock:
+            info = MediaInfo.parse(video_path)
+        general_track = next((t for t in info.tracks if t.track_type == "General"), None)
+        video_track = next((t for t in info.tracks if t.track_type == "Video"), None)
+
+        if video_track is not None:
+            raw_w = getattr(video_track, "width", None)
+            raw_h = getattr(video_track, "height", None)
+            if raw_w and raw_h:
+                width = int(raw_w)
+                height = int(raw_h)
+
+        raw_dur = getattr(general_track, "duration", None) if general_track else None
+        if not raw_dur and video_track is not None:
+            raw_dur = getattr(video_track, "duration", None)
+        if raw_dur:
+            try:
+                duration = float(raw_dur) / 1000.0
+            except (TypeError, ValueError):
+                duration = 0.0
+    except Exception as e:
+        logging.debug("MediaInfo header probe failed for %s: %s", video_path, e)
+
+    if width <= 0 or height <= 0:
+        try:
+            fb_w, fb_h = get_video_size(video_path)
+            if fb_w and fb_h:
+                width = int(fb_w)
+                height = int(fb_h)
+        except Exception as e:
+            logging.debug("Fallback get_video_size failed for %s: %s", video_path, e)
+
+    if width <= 0 or height <= 0:
+        width = 0
+        height = 0
+    if duration <= 0.0:
+        duration = 0.0
+
+    result = (width, height, duration)
+    _store_video_header_cache(key, result)
+    return result
+
+
 def create_menu(app: Any, parent: Any) -> Menu:
     """
     Build a themed Tkinter menu and wrap add_* so menu use triggers the app's
@@ -593,7 +715,8 @@ def extract_video_info(file_path: str) -> dict[str, Any]:
     }
 
     try:
-        info = MediaInfo.parse(file_path)
+        with _mediainfo_lock:
+            info = MediaInfo.parse(file_path)
         general_track = next((t for t in info.tracks if t.track_type == "General"), None)
         video_track = next((t for t in info.tracks if t.track_type == "Video"), None)
         audio_track = next((t for t in info.tracks if t.track_type == "Audio"), None)
@@ -665,6 +788,16 @@ def extract_video_info(file_path: str) -> dict[str, Any]:
     except Exception as e:
         logging.error("Failed to extract media info from %s: %s", file_path, e)
 
+    if result["width"] and result["height"]:
+        _store_video_header_cache(
+            _norm_header_cache_key(file_path),
+            (
+                int(result["width"]),
+                int(result["height"]),
+                float(result["duration"] or 0.0),
+            ),
+        )
+
     return result
 
 
@@ -685,3 +818,330 @@ def parse_srt_file(path: str) -> list[dict[str, Any]]:
         start_seconds = h * 3600 + m * 60 + s
         subtitles.append({"start": start_seconds, "text": text})
     return subtitles
+
+
+class ResolvedDirectoryPath(NamedTuple):
+    """Result of smart directory path resolution from user input / clipboard."""
+
+    path: str
+    from_file: bool = False
+    unchecked_unc: bool = False
+
+
+_INVISIBLE_PATH_CHARS_RE = re.compile(
+    r"[\ufeff\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\x00-\x08\x0b\x0c\x0e-\x1f]"
+)
+_QUOTE_CHARS = "\"'`\u201c\u201d\u201e\u2018\u2019\u00ab\u00bb"
+_BRACKET_PAIRS = (("(", ")"), ("[", "]"), ("{", "}"), ("<", ">"))
+_ALL_EDGE_BRACKETS = "()[]{}<>"
+_TRAILING_JUNK = ",;."
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:(?:[\\/]|$)")
+_EMBEDDED_WIN_PATH_RE = re.compile(
+    r"([A-Za-z]:[\\/][^\r\n<>|*?\"]*|\\\\[^\\/\s]+[\\/][^\r\n<>|*?\"]*)"
+)
+
+
+def _strip_invisible_path_chars(text: str) -> str:
+    cleaned = _INVISIBLE_PATH_CHARS_RE.sub("", text)
+    return cleaned.replace("\u00a0", " ")
+
+
+def _looks_like_explicit_path(candidate: str) -> bool:
+    """Require an absolute / drive / UNC / home / env-var path so random words never match CWD."""
+    if not candidate:
+        return False
+    if candidate.startswith(("\\\\", "//", "~")):
+        return True
+    if _WIN_DRIVE_RE.match(candidate):
+        return True
+    if candidate.lower().startswith("file://"):
+        return True
+    if os.name != "nt" and candidate.startswith("/"):
+        return True
+    if "%" in candidate:
+        expanded = os.path.expandvars(candidate)
+        if expanded != candidate and (
+            os.path.isabs(expanded) or _WIN_DRIVE_RE.match(expanded)
+        ):
+            return True
+    return False
+
+
+def _normalize_path_candidate(raw: str) -> str:
+    s = raw.strip()
+    if not s:
+        return ""
+
+    # Handle file:// / file:/// URIs copied from browsers or Electron apps.
+    low = s.lower()
+    if low.startswith("file://"):
+        body = s[7:]
+        if body.lower().startswith("localhost/"):
+            body = body[len("localhost") :]
+        body = unquote(body)
+        if os.name == "nt":
+            if len(body) >= 3 and body[0] == "/" and body[2] == ":" and body[1].isalpha():
+                body = body[1:]
+            elif not body.startswith("/") and "/" in body:
+                # file://server/share/dir -> \\server\share\dir
+                body = "\\\\" + body
+        s = body
+
+    # Expand ~ and %ENV% variables.
+    if s.startswith("~"):
+        s = os.path.expanduser(s)
+    if "%" in s:
+        s = os.path.expandvars(s)
+
+    if os.name == "nt":
+        is_unc = s.startswith("\\\\") or s.startswith("//")
+        s = s.replace("/", "\\")
+        if is_unc:
+            rest = re.sub(r"\\{2,}", r"\\", s.lstrip("\\"))
+            s = "\\\\" + rest
+        else:
+            s = re.sub(r"\\{2,}", r"\\", s)
+        # Bare drive letter "E:" -> "E:\" so we don't resolve relative to that drive's CWD.
+        if len(s) == 2 and s[0].isalpha() and s[1] == ":":
+            s = s + "\\"
+
+    return s
+
+
+def _probe_directory_candidate(
+    candidate: str,
+    *,
+    allow_file_parent: bool = True,
+    check_unc: bool = True,
+    seen: set[str] | None = None,
+) -> ResolvedDirectoryPath | None:
+    if not candidate or len(candidate) > 4096:
+        return None
+    if not _looks_like_explicit_path(candidate):
+        return None
+
+    norm = _normalize_path_candidate(candidate)
+    if not norm:
+        return None
+
+    if seen is not None:
+        key = norm.lower() if os.name == "nt" else norm
+        if key in seen:
+            return None
+        seen.add(key)
+
+    if os.name == "nt" and norm.startswith("\\\\") and not check_unc:
+        # Avoid blocking the UI on offline UNC shares during hover tooltip previews.
+        parts = [p for p in norm.lstrip("\\").split("\\") if p]
+        if len(parts) >= 2:
+            return ResolvedDirectoryPath(path=os.path.normpath(norm), from_file=False, unchecked_unc=True)
+        return None
+
+    try:
+        if os.path.isdir(norm):
+            return ResolvedDirectoryPath(path=os.path.normpath(norm), from_file=False)
+        if allow_file_parent and os.path.isfile(norm):
+            parent = os.path.dirname(os.path.normpath(norm))
+            if parent and os.path.isdir(parent):
+                return ResolvedDirectoryPath(path=parent, from_file=True)
+    except OSError:
+        return None
+    return None
+
+
+def _strip_quotes_and_spaces(text: str) -> str:
+    s = text.strip()
+    for _ in range(4):
+        prev = s
+        s = s.strip().strip(_QUOTE_CHARS).strip()
+        if s == prev:
+            break
+    return s
+
+
+def _resolve_single_line(
+    line: str,
+    *,
+    allow_file_parent: bool = True,
+    check_unc: bool = True,
+    seen: set[str],
+) -> ResolvedDirectoryPath | None:
+    # Step 1: Exact text after trimming whitespace and invisible characters.
+    # Protects real folder names containing brackets/parens like "E:\Filmy (2024)".
+    base = _strip_invisible_path_chars(line).strip()
+    if not base:
+        return None
+
+    hit = _probe_directory_candidate(
+        base, allow_file_parent=allow_file_parent, check_unc=check_unc, seen=seen
+    )
+    if hit is not None:
+        return hit
+
+    # Step 2: Strip surrounding/unmatched quotes & backticks + spaces.
+    unquoted = _strip_quotes_and_spaces(base)
+    hit = _probe_directory_candidate(
+        unquoted, allow_file_parent=allow_file_parent, check_unc=check_unc, seen=seen
+    )
+    if hit is not None:
+        return hit
+
+    # Step 3: Iteratively peel paired outer brackets, stray leading/trailing brackets,
+    # quotes, and trailing punctuation (",", ";", ".").
+    cur = unquoted
+    for _ in range(8):
+        progressed = False
+
+        # 3a. Peel paired outer brackets e.g. (E:\Filmy (2024)) -> E:\Filmy (2024)
+        # First probe single-side trims so "(E:\Filmy (2024)" keeps its real trailing ")".
+        for open_b, close_b in _BRACKET_PAIRS:
+            if len(cur) >= 2 and cur[0] == open_b and cur[-1] == close_b:
+                for side_try in (
+                    _strip_quotes_and_spaces(cur[1:]),
+                    _strip_quotes_and_spaces(cur[:-1]),
+                ):
+                    hit = _probe_directory_candidate(
+                        side_try,
+                        allow_file_parent=allow_file_parent,
+                        check_unc=check_unc,
+                        seen=seen,
+                    )
+                    if hit is not None:
+                        return hit
+                nxt = _strip_quotes_and_spaces(cur[1:-1])
+                if nxt != cur:
+                    cur = nxt
+                    progressed = True
+                    hit = _probe_directory_candidate(
+                        cur, allow_file_parent=allow_file_parent, check_unc=check_unc, seen=seen
+                    )
+                    if hit is not None:
+                        return hit
+
+        # 3b. Peel stray leading bracket / quote / whitespace
+        if cur and cur[0] in _ALL_EDGE_BRACKETS + _QUOTE_CHARS + " \t":
+            nxt = _strip_quotes_and_spaces(cur[1:])
+            if nxt != cur:
+                cur = nxt
+                progressed = True
+                hit = _probe_directory_candidate(
+                    cur, allow_file_parent=allow_file_parent, check_unc=check_unc, seen=seen
+                )
+                if hit is not None:
+                    return hit
+
+        # 3c. Peel stray trailing bracket / punctuation / quote / whitespace
+        if cur and cur[-1] in _ALL_EDGE_BRACKETS + _TRAILING_JUNK + _QUOTE_CHARS + " \t":
+            nxt = _strip_quotes_and_spaces(cur[:-1])
+            if nxt != cur:
+                cur = nxt
+                progressed = True
+                hit = _probe_directory_candidate(
+                    cur, allow_file_parent=allow_file_parent, check_unc=check_unc, seen=seen
+                )
+                if hit is not None:
+                    return hit
+
+        if not progressed:
+            break
+
+    # Step 4: Missing closing bracket at the end of a folder name (e.g. "E:\Filmy (2024").
+    for candidate_root in (unquoted, cur):
+        if not candidate_root:
+            continue
+        leaf = os.path.basename(candidate_root.rstrip("\\/"))
+        for open_b, close_b in _BRACKET_PAIRS:
+            diff = leaf.count(open_b) - leaf.count(close_b)
+            if 0 < diff <= 2:
+                repaired = candidate_root + (close_b * diff)
+                hit = _probe_directory_candidate(
+                    repaired, allow_file_parent=allow_file_parent, check_unc=check_unc, seen=seen
+                )
+                if hit is not None:
+                    return hit
+
+    # Step 5: Extract embedded Windows drive or UNC path from surrounding text
+    # (e.g. 'cd "E:\foo\bar"', 'Folder: E:\foo\bar (12 items)').
+    for match in _EMBEDDED_WIN_PATH_RE.finditer(base):
+        sub = _strip_quotes_and_spaces(match.group(1))
+        if not sub:
+            continue
+        # Test full match and progressively trimmed trailing brackets/punctuation/spaces.
+        trim_cur = sub
+        for _ in range(8):
+            hit = _probe_directory_candidate(
+                trim_cur, allow_file_parent=allow_file_parent, check_unc=check_unc, seen=seen
+            )
+            if hit is not None:
+                return hit
+            if trim_cur and trim_cur[-1] in _ALL_EDGE_BRACKETS + _TRAILING_JUNK + _QUOTE_CHARS + " \t":
+                trim_cur = _strip_quotes_and_spaces(trim_cur[:-1])
+            else:
+                break
+        # Also handle trailing parenthetical note like "E:\foo\bar (12 files)"
+        paren_idx = sub.rfind(" (")
+        if paren_idx > 2:
+            hit = _probe_directory_candidate(
+                sub[:paren_idx].strip(),
+                allow_file_parent=allow_file_parent,
+                check_unc=check_unc,
+                seen=seen,
+            )
+            if hit is not None:
+                return hit
+
+    # Step 6: Last-resort cleanup of accidental spaces around backslashes ("E:\foo \ bar").
+    if os.name == "nt" and cur and "\\" in cur:
+        collapsed = re.sub(r"\s*\\\s*", r"\\", cur)
+        if collapsed != cur:
+            hit = _probe_directory_candidate(
+                collapsed, allow_file_parent=allow_file_parent, check_unc=check_unc, seen=seen
+            )
+            if hit is not None:
+                return hit
+
+    return None
+
+
+def resolve_directory_path_info(
+    raw: str | None,
+    *,
+    allow_file_parent: bool = True,
+    check_unc: bool = True,
+) -> ResolvedDirectoryPath | None:
+    """Resolve messy user/clipboard input into an existing directory path.
+
+    Tries exact trimmed text first (preserving valid folder names that contain
+    spaces or brackets), then applies progressively looser repairs (quotes,
+    slanted/doubled slashes, ``file://`` URLs, stray/missing brackets, embedded
+    paths). Only accepts a repaired candidate if it exists on disk.
+    """
+    if not raw or not isinstance(raw, str):
+        return None
+
+    snippet = raw[:8192]
+    lines = [ln for ln in snippet.splitlines() if _strip_invisible_path_chars(ln).strip()]
+    if not lines:
+        return None
+
+    seen: set[str] = set()
+    for line in lines[:5]:
+        hit = _resolve_single_line(
+            line,
+            allow_file_parent=allow_file_parent,
+            check_unc=check_unc,
+            seen=seen,
+        )
+        if hit is not None:
+            return hit
+    return None
+
+
+def resolve_directory_path(
+    raw: str | None,
+    *,
+    allow_file_parent: bool = True,
+) -> str | None:
+    """Return an existing normalized directory path from messy input, or None."""
+    hit = resolve_directory_path_info(raw, allow_file_parent=allow_file_parent, check_unc=True)
+    return hit.path if hit is not None else None
